@@ -1,0 +1,18 @@
+# 定理—审计—源码—单测—实盘五维溯源总表
+# Five-Dimensional Theorem-to-Code Traceability Map
+
+本表仅收录经**独立数学审计席**正式验收通过的 `THEORY15`–`THEORY19` 定理及适用边界；所有结论均可直接对应到本仓库源码模块、自动化单测与 512 局盲测消融数据。
+
+| 专论章节 | 定理编号 | 核心数学结论与关键常数 | 独立审计边界 | 对应源码模块 | 自动化校验入口 | 实盘盲测验证 |
+| :---: | :---: | --- | --- | --- | --- | --- |
+| 第 1、7 章 | `THEORY15-T1` | 链式通关概率 $P(S_{99})=\prod_{j=1}^{99}(1-h_j)$；移除爆醉双重扣分，吸收分支仅对已证致死事件启用（修正旧式在 98 胜零命下的 $-89/20$ 反选缺陷，真遗憾 $7/10$） | 无硬叶误差证书时仅作排序，不签零遗憾；一命可恢复支路须保留 $bq_B$ | `rust/crates/pukey-engine/src/search.rs`（`TreeEval::utility`） | `cargo test --workspace` | V3→V4 奠基，第 15–99 轮留存率拉至 100.00% |
+| 第 3、8 章 | `THEORY15-T2` / `THEORY16-T2` | 信息松弛对偶与局部可算上界，严格拆分公开最优、全知上界与抽样误差 | 不得把冻结价值网直接充当截断上界；随机退出时刻需计入边界项 | `rust/crates/pukey-engine/src/search.rs` | `python/v4_verify.py` | 指导 V4.2/V4.3 识别前期真缺口 vs 随机底噪 |
+| 第 8 章 | `THEORY16-T1` | 带噪叶估值下的正则化搜索改进解析下界与最优温度 $\tau^* = 2W / \ln(d/r)$，严格证改进条件 $0 < r < d$ | $r \ge d$ 时无严格改进保证，须回退原策略 | `rust/crates/pukey-engine/src/search.rs`（`v4_tau`） | `test_v4_search_l0_l1_l2_gating_and_snr` | 消除高噪残局误翻盘，支撑 V4.2 512 局 96.48% |
+| 第 9 章 | `THEORY16-T3` / `THEORY17-T3` | 跨局配对二元随时有效序贯检验（e-过程）与跨候选家族误报率控制（四向分账门槛 $80N$，总错额 $\le 0.05$） | 仅对冻结候选与预登记序列成立；回滚不重置错额 | `python/v4_eprocess.py`、`python/v4_curriculum.py` | `test_t17_t18_theory_contracts` | 全部 512 / 2,000 局盲测晋级与对照采用 |
+| 第 7 章 | `THEORY17-T1` | 有限免费重随精确贝尔曼动态规划（$V_k = \sum_i p_i \max(u_i, V_{k-1})$）与零命高危深展 | 仅在独立同分布免费重随槽位成立；含额外费用项需单列 | `rust/crates/pukey-engine/src/search.rs`（`exact_free_reroll_bellman`） | `test_t17_bellman_reroll_and_t18_trick_no_prune_mask` | 精确计价前期免费换盘价值 |
+| 第 8 章 | `THEORY17-T2` | 噪声区硬复制原策略（$d_{\mathrm{gap}} \le \hat r \Rightarrow \mathrm{KL}(\pi\|\pi_0)=0$）与加乘混合误差半径 $\hat r = \mathrm{clamp}(\sqrt{b_0 + (c r_{\mathrm{raw}})^2}, r_{\min}, 2.5)$ | 单头估值 $r_{\mathrm{raw}}=0$ 时必须保留正底噪 $b_0$，否则噪声漏入策略网 | `rust/crates/pukey-engine/src/search.rs`（`V4Config::radius`、`build_search_policy_traced`） | `test_v4_radius_bounds`、`test_t17_bellman_reroll_and_t18_trick_no_prune_mask` | 根治第 1 大轮熵膨胀（0.783 → 0.577），纯网创 92.30% / 76.15% |
+| 第 6 章 | `THEORY18-T2` | 诡计阶段 12 位严格无损动作交换安全掩码（仅当掩码全 0 时可无损商化交换） | 暗杯揭示、限牌词条、税收词条与重洗均默认阻断（默认拒绝原则） | `rust/crates/pukey-engine/src/search.rs`（`trick_pair_no_prune_mask`） | `test_t17_bellman_reroll_and_t18_trick_no_prune_mask` | 零损压缩诡计阶段搜索分支 |
+| 第 10 章 | `THEORY18-T3` | 按剩余命数条件化的轮入口折扣（$\gamma=0.997$ 危局/前 18 轮 vs $0.990$ 满命安全期）与防遗忘阻尼课程 | 课程权重须满足下界夹紧，防止挤压新鲜全局样本 | `rust/crates/pukey-sim`、`python/v4_curriculum.py` | `test_v4_hazard_curriculum_and_promotion_fsm` | 全 99 轮跨阶段价值尺度统一 |
+| 第 8 章 | `THEORY19-T1` | 第 1–11 轮轮内全深期望搜索（全量升级第 2 级 + 第 2 手至第 3 手结算展树，零增第 12–99 轮负担） | 仅保排序与局部精确结算，无硬全局叶界时不签零遗憾 | `rust/crates/pukey-engine/src/search.rs`（`V43Opt::deep_early`、`budget`） | `results/v43_ablation_a_t1_deep_512.json` | 消融 A 单因子 512 局 96.48% → **96.88%**（零死率 80.66% → **82.42%**） |
+| 第 2、5 章 | `THEORY19-T2` | 共享锁死后续树 + 异构 $K$ 估值网络成对差值保守集成 $\mathrm{rank}(a)=\bar\Delta_a - \lambda(\mathrm{LP})\cdot\mathrm{std}(\Delta_a)$，免疫公共模式偏置（精确反例：$71/100 < 18/25$） | 须锁统一参考动作 $o$，不可由通关重叠率外推叶效用相关系数 $\rho$ | `rust/crates/pukey-engine/src/search.rs`（`eval_tree_locked_ensemble`、`pick_best_from_nodes_ensemble`）、`rust/pvi_bridge/src/gpu_batcher.rs`、`python/v4_ensemble_search.py` | `results/v43_ablation_b_t2_ens3_512.json`、`results/v43_ablation_c_full_student_512.json` | 消融 B 单因子 **97.07%**；与 T1 合体产生超加性协同冲至 **98.05%（502/512）**，实测 $\rho \in [0.9636, 0.9825]$ |
+| 第 10 章 | `THEORY19-T3` | 48 轮长程迭代漂移界（无锚定累计系数 $20.80$ vs 冻结初始分布锚定 $2.706152$）与高信噪比锐化锁死临界值 $\gamma^* = 1.69378889$（工程硬限 $\gamma \in [1.0, 1.25]$） | 须配合高置信 0 级样本保留；固定底座锚定不替代未见盲测验证 | `python/v4_train_pvi.py`（`--kl-base-anchor`、`--kl-base-ckpt`、`--target-sharpen`） | `v4_train_pvi.py` 参数硬守卫 + 第 2 大轮实盘日志 | 第 2 大轮前 8 轮探索随机度死锁 0.577–0.580，纯网飙至 **94.92% 通关 / 81.45% 零死 / 100% 后期留存** |

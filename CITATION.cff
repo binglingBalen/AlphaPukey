@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "AlphaPukey: Certifiable Decision Optimization & 98%+ AI Solver for PUKEY GODDESS SHOT TRICK"
+message: "If you use this software, released weights, or the accompanying monograph in research or derivative projects, please cite it as below."
+type: software
+authors:
+  - name: "冰凌Balen"
+  - name: "Neon Astra"
+license: MIT
+keywords:
+  - reinforcement-learning
+  - imperfect-information-games
+  - expectimax-search
+  - pairwise-difference-lcb
+  - sequential-testing
+  - certifiable-decision-optimization
+  - pukey-goddess-shot-trick
+preferred-citation:
+  type: article
+  title: "Certifiable Decision Optimization under Partial Information and Limited Computational Budgets"
+  authors:
+    - name: "冰凌Balen"
+    - name: "Neon Astra"
+  year: 2026
+  notes: "Accompanying technical monograph in paper/certifiable-decision-optimization-zh.md and paper/certifiable-decision-optimization-en.md"

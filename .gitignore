@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Rust build artifacts
+/rust/target/
+/rust/pvi_bridge/target/
+/rust/bridge/target/
+**/target/
+*.pdb
+*.exp
+*.lib
+
+# Local temporary & experiment scratch
+.tmp/
+scratch/
+*.log
+experiments/
+runs/
+
+# Large model binaries (distribute via GitHub Releases, verify via weights/SHA256SUMS.txt)
+*.pt
+*.pth
+*.pukey
+*.onnx
+!weights/SHA256SUMS.txt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+paper/ȫϢ޼ԤµĿ֤Ż.docx
+
+~$*.docx
+paper/不完全信息与有限计算预算下的可验证决策优化.docx
