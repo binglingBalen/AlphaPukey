@@ -731,34 +731,8 @@ impl OverlayModel {
             );
         }
 
-        if a.status == "ok" && s.shop_exit.is_some() {
-            let (_, badge) = rec_rank_badge(a, Action::LeaveSoulShop, "离开");
-            self.push_choice_box(s.shop_exit, leave, CLR_GREEN, badge);
-        }
-
-        for spot in &s.shop_spots {
-            if a.status != "ok" {
-                let (is_best, color, badge) = if !spot.inspected {
-                    (true, CLR_GOLD, "查看".to_string())
-                } else {
-                    (false, CLR_MUTED, "已查".to_string())
-                };
-                self.push_choice_box(Some(spot.rect), is_best, color, badge);
-            } else {
-                let offer = find_offer(spot.soul_id.as_deref());
-                let buy_act = offer.map(|o| Action::BuySoulOffer(o.slot));
-                let is_best_buy = !leave && buy_act.is_some() && best == buy_act;
-                let in_plan = offer.is_some_and(|o| o.buy_recommended);
-                let (color, badge) = if is_best_buy {
-                    (CLR_GREEN, "一选先买".to_string())
-                } else if in_plan {
-                    (CLR_CYAN, "组合待买".to_string())
-                } else {
-                    (CLR_MUTED, "跳过".to_string())
-                };
-                self.push_choice_box(Some(spot.rect), is_best_buy || in_plan, color, badge);
-            }
-        }
+        // Keep Soul Shop 3D view clean: omit large world-space projected boxes on shop
+        // spots and exit door; HUD panel, top banner, and confirm-dialog highlights remain active.
     }
 }
 
