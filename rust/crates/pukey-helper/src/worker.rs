@@ -188,6 +188,8 @@ pub struct HelperConfig {
     pub enabled: bool,
     #[serde(default = "default_poll_ms")]
     pub poll_ms: u64,
+    #[serde(default = "default_model")]
+    pub model: String,
     #[serde(default)]
     pub hoh_hit_prob: Option<[f32; 4]>,
 }
@@ -200,11 +202,16 @@ fn default_poll_ms() -> u64 {
     20
 }
 
+fn default_model() -> String {
+    "model.pukey".to_string()
+}
+
 impl Default for HelperConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             poll_ms: 20,
+            model: default_model(),
             hoh_hit_prob: None,
         }
     }
@@ -226,6 +233,16 @@ pub fn load_config_checked(mod_root: &Path, log_path: &Path) -> HelperConfig {
             return HelperConfig::default();
         }
     };
+    let trimmed = cfg.model.trim();
+    if trimmed.is_empty() {
+        append_log(
+            log_path,
+            "Ignoring empty model in config.json; using default model.pukey",
+        );
+        cfg.model = default_model();
+    } else {
+        cfg.model = trimmed.to_string();
+    }
     if let Some(ref mut probs) = cfg.hoh_hit_prob {
         if probs.iter().all(|p| p.is_finite()) {
             for p in probs.iter_mut() {
@@ -288,16 +305,13 @@ fn make_status_advice(seq: u64, status: &str, message: impl Into<String>) -> Adv
     }
 }
 
-fn resolve_model_path(mod_root: &Path) -> Option<PathBuf> {
-    let primary = mod_root.join("model.pukey");
-    if primary.is_file() {
-        return Some(primary);
+fn resolve_model_path(mod_root: &Path, configured_model: &str) -> PathBuf {
+    let p = Path::new(configured_model);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        mod_root.join(p)
     }
-    let secondary = mod_root.join("v8_champion.pukey");
-    if secondary.is_file() {
-        return Some(secondary);
-    }
-    None
 }
 
 fn show_startup_error(message: &str) {
@@ -720,20 +734,24 @@ pub fn run_worker_loop(mod_root: PathBuf) {
         data.hoh_hit_prob = hoh;
     }
 
+    let model_path = resolve_model_path(&mod_root, &cfg.model);
     let mut last_model_err: Option<String> = None;
     let net = loop {
-        if let Some(model_path) = resolve_model_path(&mod_root) {
+        if model_path.is_file() {
             match CpuNet::load_pukey(&model_path) {
                 Ok(n) => {
                     append_log(
                         &log_path,
-                        &format!("Loaded weights from {}", model_path.display()),
+                        &format!(
+                            "Loaded weights from {} (AlphaPukey V4.5 solver enabled)",
+                            model_path.display()
+                        ),
                     );
                     break n;
                 }
                 Err(err) => {
                     let msg = format!(
-                        "Failed to load {}: {err:#}. Replace model.pukey with a valid .pukey model file.",
+                        "Failed to load {}: {err:#}. Place a valid AlphaPukey .pukey model file there or update `model` in config.json.",
                         model_path.display()
                     );
                     if last_model_err.as_deref() != Some(msg.as_str()) {
@@ -744,11 +762,14 @@ pub fn run_worker_loop(mod_root: PathBuf) {
                 }
             }
         } else {
-            let msg = "Missing model weights: place v8_champion.pukey as ue4ss/Mods/PukeyHelper/model.pukey";
-            if last_model_err.as_deref() != Some(msg) {
-                append_log(&log_path, msg);
-                show_startup_error(msg);
-                last_model_err = Some(msg.to_string());
+            let msg = format!(
+                "Missing model weights: place a valid .pukey file at {} (or set `model` in config.json)",
+                model_path.display()
+            );
+            if last_model_err.as_deref() != Some(msg.as_str()) {
+                append_log(&log_path, &msg);
+                show_startup_error(&msg);
+                last_model_err = Some(msg);
             }
         }
         std::thread::sleep(Duration::from_secs(2));
