@@ -17,7 +17,7 @@ use pukey_sim::{Action, GameData, Phase, Rng};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::search::{LeafCache, SearchAdvice, SearchBackend, advise_cached};
+use crate::search::{LeafCache, SearchAdvice, SearchBackend, advise_cached, advise_v45_cached};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LiveHandCard {
@@ -289,6 +289,7 @@ pub struct AdvisorSession {
     belief: BoardBelief,
     belief_locked: bool,
     cache: LeafCache,
+    v45_solver: bool,
 }
 
 impl Default for AdvisorSession {
@@ -305,7 +306,14 @@ impl AdvisorSession {
             belief: BoardBelief::from_dealt([0; 3]),
             belief_locked: false,
             cache: LeafCache::new(),
+            v45_solver: false,
         }
+    }
+
+    pub fn new_v45() -> Self {
+        let mut s = Self::new();
+        s.v45_solver = true;
+        s
     }
 
     pub fn process_snapshot<B: SearchBackend>(
@@ -461,7 +469,11 @@ impl AdvisorSession {
             ));
         }
 
-        let advice = advise_cached(data, backend, &st, &mut self.cache);
+        let advice = if self.v45_solver {
+            advise_v45_cached(data, backend, &st, &mut self.cache)
+        } else {
+            advise_cached(data, backend, &st, &mut self.cache)
+        };
         Ok(self.format_advice(
             data,
             snap,

@@ -473,7 +473,7 @@ impl WorkerState {
         stale_screen: Option<StaleFile>,
     ) -> Self {
         Self {
-            session: AdvisorSession::new(),
+            session: AdvisorSession::new_v45(),
             last_raw: String::new(),
             err_tracker: JsonErrTracker::default(),
             last_screen: String::new(),

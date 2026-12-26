@@ -358,7 +358,7 @@ impl ChallengeState {
                 for &(drinks, w_prob) in worlds.as_slice() {
                     let d = data.drink(drinks[s] as usize);
                     intrinsic_slot_delta +=
-                        w_prob * (self.preview_fam_drink_delta(d, rule_mult, gmult) as f32);
+                        w_prob * (self.preview_slot_drink_delta(d, s, rule_mult) as f32);
                 }
                 out[base + SLOT_EXP_ALC_OFFSET] = (intrinsic_slot_delta / 99.0).clamp(-1.0, 1.0);
 
@@ -404,8 +404,7 @@ impl ChallengeState {
                         let mut fam_turn_raw = 0i32;
                         for &fs in fam_picks {
                             let d = data.drink(drinks[fs] as usize);
-                            fam_turn_raw +=
-                                self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[fs]);
+                            fam_turn_raw += self.preview_slot_drink_delta(d, fs, rule_mult);
                         }
                         let (next_fam, fam_turn_alc_delta, fam_busted_first) =
                             if !fam_picks.is_empty() {
@@ -424,14 +423,11 @@ impl ChallengeState {
                         let mut player_turn_raw = 0i32;
                         for &ps in picks_slice {
                             let d = data.drink(drinks[ps] as usize);
-                            player_turn_raw += self.preview_fam_drink_delta_at(
-                                d,
-                                rule_mult,
-                                self.glass_mult[ps],
-                                next_fam,
-                            );
+                            let base = self.preview_slot_drink_delta_at(d, ps, rule_mult, next_fam);
+                            player_turn_raw += self.apply_player_per_glass_buffs(d, base);
                         }
-                        let raw_player_delta = player_turn_raw + hand_alc_offset;
+                        let _ = hand_alc_offset;
+                        let raw_player_delta = player_turn_raw;
 
                         for (halve, ph) in [(true, p_halve), (false, 1.0 - p_halve)] {
                             if ph <= 0.0 {

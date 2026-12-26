@@ -289,7 +289,7 @@ def run_autopsy_search_gpu(
                     break
                 og = obs_gpu[:n]
                 og.copy_(obs_pin[:n], non_blocking=True)
-                with torch.amp.autocast("xpu", dtype=torch.bfloat16, enabled=use_bf16):
+                with torch.amp.autocast(device.type if device.type != "cpu" else "cpu", dtype=torch.bfloat16, enabled=use_bf16):
                     if critic_mode == "v4":
                         out_rows = net.critic.rows(og).float()
                     else:
@@ -302,7 +302,7 @@ def run_autopsy_search_gpu(
         rc = lib.pvi_autopsy_gpu_finish(job, rows.ctypes.data)
     elapsed = time.perf_counter() - t0
     assert rc == 0, f"pvi_autopsy_gpu_finish rc={rc}"
-    mode_name = {0: "policy", 1: "stock_search", 2: "v3_math_search", 3: "v4_search", 4: "v43_deep_search"}[search_mode]
+    mode_name = {0: "policy", 1: "stock_search", 2: "v3_math_search", 3: "v4_search", 4: "v43_deep_search", 5: "v45_search"}[search_mode]
     return _summarize_rows(rows, str(pukey), episodes, seed, mode_name, elapsed)
 
 
@@ -316,7 +316,7 @@ def run_autopsy(pukey: Path, episodes: int, seed: int, search_mode: int, c_cal=1
     rc = lib.pvi_autopsy_cpu(str(pukey).encode("utf-8"), seed, episodes, search_mode, rows.ctypes.data, c_cal, b0_cal, r_min, lp_gamma)
     elapsed = time.perf_counter() - t0
     assert rc == 0, f"pvi_autopsy_cpu rc={rc}"
-    mode_name = {0: "policy", 1: "stock_search", 2: "v3_math_search", 3: "v4_search", 4: "v43_deep_search"}[search_mode]
+    mode_name = {0: "policy", 1: "stock_search", 2: "v3_math_search", 3: "v4_search", 4: "v43_deep_search", 5: "v45_search"}[search_mode]
     return _summarize_rows(rows, str(pukey), episodes, seed, mode_name, elapsed)
 
 
@@ -347,6 +347,7 @@ def main():
     p.add_argument("--lp-cond-gamma", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--v4-search", action="store_true")
     p.add_argument("--v43-deep", action="store_true", help="THEORY19-T1: V4.3 deep R1-R11 Turn-3 intra-round settlement search")
+    p.add_argument("--v45", action="store_true", help="V4.5 full solver: FamRule Bellman DP, early BoardReroll guard, R1-R9 Turn-4, lossless DAG dedup")
     p.add_argument("--math-search", action="store_true")
     p.add_argument("--gpu-search", action="store_true", help="Use B580 XPU Dynamic Micro-Batcher for search leaf eval")
     p.add_argument("--gpu-policy", action="store_true", help="Use B580 XPU Dynamic Micro-Batcher for FP32 policy autopsy")
@@ -357,7 +358,7 @@ def main():
     p.add_argument("--compare-json", type=str, default=None, help="Compare paired e-process against baseline autopsy JSON")
     args = p.parse_args()
 
-    mode = 4 if args.v43_deep else 3 if args.v4_search else 2 if args.math_search else (1 if args.search else 0)
+    mode = 5 if args.v45 else 4 if args.v43_deep else 3 if args.v4_search else 2 if args.math_search else (1 if args.search else 0)
     if not (0 < args.c_cal < float("inf") and 0 <= args.b0_cal < float("inf") and 0 < args.r_min <= 2.5 and args.episodes > 0):
         p.error("require 0 < r_min <= 2.5, positive finite c_cal, non-negative finite b0_cal and valid sample count")
     if args.gpu_search and mode > 0:

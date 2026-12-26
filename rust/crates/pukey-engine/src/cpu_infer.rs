@@ -377,32 +377,63 @@ impl CpuTrunk {
         matvec_bias(&self.global_enc, global, &mut scratch.tokens[..ed]);
 
         let mut slot_valid = [false; 3];
-        for (s, valid_flag) in slot_valid.iter_mut().enumerate() {
+        for s in 0..3 {
             let start = GLOBAL_DIM + s * SLOT_DIM;
             let sl = &obs[start..start + SLOT_DIM];
-            let tok_dst = &mut scratch.tokens[(1 + s) * ed..(2 + s) * ed];
             if sl[SLOT_INTACT_OFFSET] > 0.5 {
-                *valid_flag = true;
+                slot_valid[s] = true;
                 active_indices[active_len] = 1 + s;
                 active_len += 1;
-                matvec_bias(&self.slot_enc, sl, tok_dst);
+                // V4.5-U5b (0.0 ULP lossless): reuse identical intact slot token projection.
+                let mut copied = false;
+                for prev_s in 0..s {
+                    if slot_valid[prev_s] {
+                        let pstart = GLOBAL_DIM + prev_s * SLOT_DIM;
+                        if &obs[pstart..pstart + SLOT_DIM] == sl {
+                            let src_start = (1 + prev_s) * ed;
+                            let dst_start = (1 + s) * ed;
+                            scratch.tokens.copy_within(src_start..src_start + ed, dst_start);
+                            copied = true;
+                            break;
+                        }
+                    }
+                }
+                if !copied {
+                    let tok_dst = &mut scratch.tokens[(1 + s) * ed..(2 + s) * ed];
+                    matvec_bias(&self.slot_enc, sl, tok_dst);
+                }
             } else {
-                tok_dst.fill(0.0);
+                scratch.tokens[(1 + s) * ed..(2 + s) * ed].fill(0.0);
             }
         }
 
         let mut offer_valid = [false; 3];
-        for (k, valid_flag) in offer_valid.iter_mut().enumerate() {
+        for k in 0..3 {
             let start = GLOBAL_DIM + 3 * SLOT_DIM + k * OFFER_DIM;
             let of = &obs[start..start + OFFER_DIM];
-            let tok_dst = &mut scratch.tokens[(4 + k) * ed..(5 + k) * ed];
             if of[OFFER_PRESENT_OFFSET] > 0.5 {
-                *valid_flag = true;
+                offer_valid[k] = true;
                 active_indices[active_len] = 4 + k;
                 active_len += 1;
-                matvec_bias(&self.offer_enc, of, tok_dst);
+                let mut copied = false;
+                for prev_k in 0..k {
+                    if offer_valid[prev_k] {
+                        let pstart = GLOBAL_DIM + 3 * SLOT_DIM + prev_k * OFFER_DIM;
+                        if &obs[pstart..pstart + OFFER_DIM] == of {
+                            let src_start = (4 + prev_k) * ed;
+                            let dst_start = (4 + k) * ed;
+                            scratch.tokens.copy_within(src_start..src_start + ed, dst_start);
+                            copied = true;
+                            break;
+                        }
+                    }
+                }
+                if !copied {
+                    let tok_dst = &mut scratch.tokens[(4 + k) * ed..(5 + k) * ed];
+                    matvec_bias(&self.offer_enc, of, tok_dst);
+                }
             } else {
-                tok_dst.fill(0.0);
+                scratch.tokens[(4 + k) * ed..(5 + k) * ed].fill(0.0);
             }
         }
 
@@ -2194,6 +2225,10 @@ fn matvec_bias(lw: &LinearW, x: &[f32], out: &mut [f32]) {
             .zip(r2.as_chunks::<8>().0.iter())
             .zip(r3.as_chunks::<8>().0.iter())
         {
+            // V4.5-U5c (0.0 ULP lossless): skip all-zero 8-float input chunks (common in sparse obs/global).
+            if *xc == [0.0; 8] {
+                continue;
+            }
             for j in 0..8 {
                 let xj = xc[j];
                 a0[j] = c0[j].mul_add(xj, a0[j]);

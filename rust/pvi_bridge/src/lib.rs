@@ -745,11 +745,19 @@ pub unsafe extern "C" fn pvi_search_ensemble_gpu_start(
     let hindsight = std::mem::take(&mut eng_ref.hindsight);
     let cliff_round = eng_ref.cliff_round;
     let cfg = eng_ref.cfg;
+    let deep_r14 = (deep_early & 32) != 0;
     let v43_opt = Some(V43Opt {
-        deep_early: deep_early != 0,
+        deep_early: (deep_early & 1) != 0,
         lam_lp0,
         lam_lp1,
         lam_lp2,
+        complementary_coverage: (deep_early & 4) != 0,
+        ensemble_leaf_cache: (deep_early & 8) != 0,
+        all_pairs_lcb: (deep_early & 16) != 0,
+        deep_early_max_round: if deep_r14 { 14 } else { 11 },
+        turn2_frontier_cap: if deep_r14 { 48 } else { 32 },
+        turn3_frontier_cap: if deep_r14 { 28 } else { 20 },
+        v45_upgrades: (deep_early & 64) != 0,
     });
     let nw = n_workers.max(1);
     let k = k_models.max(2);
@@ -913,7 +921,11 @@ pub unsafe extern "C" fn pvi_autopsy_gpu_start(
                                 only
                             } else {
                                 decs += 1;
-                                if use_search == 4 {
+                                if use_search == 5 {
+                                    let cfg = V4Config { lp_gamma: lp_gamma != 0, c_cal, b0_cal, r_min, force_l2: false };
+                                    let opt = V43Opt::v45_full();
+                                    select_best_action_v43_cached(&data, backend, &st, &mut cache, cfg, opt).action
+                                } else if use_search == 4 {
                                     let cfg = V4Config { lp_gamma: lp_gamma != 0, c_cal, b0_cal, r_min, force_l2: false };
                                     let opt = V43Opt { deep_early: true, ..V43Opt::default() };
                                     select_best_action_v43_cached(&data, backend, &st, &mut cache, cfg, opt).action
@@ -1034,11 +1046,19 @@ pub unsafe extern "C" fn pvi_autopsy_ensemble_gpu_start(
     let batcher = EnsembleGpuBatcher::new(nw, target_batch, max_batch, k);
     let b_thread = Arc::clone(&batcher);
     let gpu_single_slot0 = (deep_early & 2) != 0;
+    let deep_r14 = (deep_early & 32) != 0;
     let opt = V43Opt {
         deep_early: (deep_early & 1) != 0,
         lam_lp0,
         lam_lp1,
         lam_lp2,
+        complementary_coverage: (deep_early & 4) != 0,
+        ensemble_leaf_cache: (deep_early & 8) != 0,
+        all_pairs_lcb: (deep_early & 16) != 0,
+        deep_early_max_round: if deep_r14 { 14 } else { 11 },
+        turn2_frontier_cap: if deep_r14 { 48 } else { 32 },
+        turn3_frontier_cap: if deep_r14 { 28 } else { 20 },
+        v45_upgrades: (deep_early & 64) != 0,
     };
 
     let handle = std::thread::spawn(move || {
@@ -2096,6 +2116,10 @@ pub unsafe extern "C" fn pvi_autopsy_cpu(
                             st.write_obs(&data, &mut obs_buf);
                             net.infer_actor_one_tls(&obs_buf, &mask, &mut lp_buf);
                             select_greedy_action_canonical(&st,&lp_buf, &mask)
+                        } else if use_search == 5 {
+                            select_best_action_v43_cached(&data, &net, &st, &mut cache, V4Config{c_cal,b0_cal,r_min,lp_gamma:lp_gamma!=0,force_l2:false}, V43Opt::v45_full()).action
+                        } else if use_search == 4 {
+                            select_best_action_v43_cached(&data, &net, &st, &mut cache, V4Config{c_cal,b0_cal,r_min,lp_gamma:lp_gamma!=0,force_l2:false}, V43Opt{deep_early:true, ..V43Opt::default()}).action
                         } else if use_search == 3 {
                             select_best_action_v4_cached(&data,&net,&st,&mut cache,V4Config{c_cal,b0_cal,r_min,lp_gamma:lp_gamma!=0,force_l2:false}).action
                         } else if use_search == 2 {

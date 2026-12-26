@@ -65,6 +65,11 @@ def run_ensemble_search_gpu(
     b0_cal: float = 0.01,
     r_min: float = 0.05,
     lp_gamma: bool = True,
+    v44_coverage: bool = False,
+    v44_ens_cache: bool = False,
+    v44_all_pairs: bool = False,
+    v44_deep_r14: bool = False,
+    v45_upgrades: bool = False,
     target_batch: int = 1024,
     max_batch: int = 4096,
     n_workers: int = 32,
@@ -81,7 +86,12 @@ def run_ensemble_search_gpu(
     actor_pt_res = actor_pukey.with_suffix(".pt").resolve()
     match_idx = None
     for i, (_a, _m, cp) in enumerate(critic_specs):
-        if cp.resolve() == actor_pt_res:
+        c_res = cp.resolve()
+        if c_res == actor_pt_res or (
+            actor_res.name.startswith("student_")
+            and c_res.parent == actor_res.parent
+            and c_res.name == "best_student.pt"
+        ):
             match_idx = i
             break
     use_gpu_single = (match_idx is not None) and (device.type != "cpu")
@@ -119,7 +129,15 @@ def run_ensemble_search_gpu(
     sum_uu = np.zeros((k, k), dtype=np.float64)
     n_leaves_tot = 0
 
-    deep_flags = (1 if deep_early else 0) | (2 if use_gpu_single else 0)
+    deep_flags = (
+        (1 if deep_early else 0)
+        | (2 if use_gpu_single else 0)
+        | (4 if v44_coverage else 0)
+        | (8 if v44_ens_cache else 0)
+        | (16 if v44_all_pairs else 0)
+        | (32 if v44_deep_r14 else 0)
+        | (64 if v45_upgrades else 0)
+    )
     t0 = time.perf_counter()
     job = lib.pvi_autopsy_ensemble_gpu_start(
         str(actor_pukey).encode("utf-8"), seed, episodes, deep_flags,
@@ -172,6 +190,13 @@ def run_ensemble_search_gpu(
         summary["ensemble"]["leaf_utility_corr"] = [[round(float(x), 4) for x in row] for row in corr]
         summary["ensemble"]["leaf_utility_std"] = [round(float(x), 4) for x in sd]
     summary["ensemble"]["gpu_single_slot0"] = use_gpu_single
+    summary["ensemble"]["v45"] = {
+        "complementary_coverage": v44_coverage,
+        "ensemble_leaf_cache": v44_ens_cache,
+        "all_pairs_lcb": v44_all_pairs,
+        "deep_r14_frontier": v44_deep_r14,
+        "v45_upgrades": v45_upgrades,
+    }
     return summary
 
 
@@ -188,15 +213,28 @@ def main():
     p.add_argument("--c-cal", type=float, default=1.0)
     p.add_argument("--b0-cal", type=float, default=0.01)
     p.add_argument("--r-min", type=float, default=0.05)
+    p.add_argument("--v44-coverage", action="store_true")
+    p.add_argument("--v44-ens-cache", action="store_true")
+    p.add_argument("--v44-all-pairs", action="store_true")
+    p.add_argument("--v44-deep-r14", action="store_true")
+    p.add_argument("--v44-full", action="store_true")
+    p.add_argument("--v45-full", action="store_true")
     p.add_argument("--out-json", type=str, default=None)
     p.add_argument("--compare-json", type=str, default=None)
     args = p.parse_args()
+
+    cov = args.v44_coverage or args.v44_full or args.v45_full
+    ec = args.v44_ens_cache or args.v44_full or args.v45_full
+    ap = args.v44_all_pairs or args.v44_full or args.v45_full
+    dr = args.v44_deep_r14 or args.v44_full or args.v45_full
+    v45 = args.v45_full
 
     specs = [parse_model_spec(s) for s in args.critic]
     s = run_ensemble_search_gpu(
         Path(args.actor_pukey), specs, args.episodes, args.seed,
         deep_early=args.deep_early, lam_lp0=args.lam_lp0, lam_lp1=args.lam_lp1, lam_lp2=args.lam_lp2,
         c_cal=args.c_cal, b0_cal=args.b0_cal, r_min=args.r_min,
+        v44_coverage=cov, v44_ens_cache=ec, v44_all_pairs=ap, v44_deep_r14=dr, v45_upgrades=v45,
     )
     print_summary(s)
     if "leaf_utility_corr" in s["ensemble"]:

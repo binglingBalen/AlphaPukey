@@ -360,13 +360,75 @@ pub fn exact_free_reroll_bellman(probs: &[f32], utils: &[f32], free_left: usize)
 #[derive(Clone,Copy)]
 struct V4Root { lp: i32, level: u8, gamma: f32, gap: f32, radius: f32, force_l2: bool }
 
-/// THEORY19-T1 & T2 runtime search extension (kept strictly off for `search_mode <= 3`).
+/// THEORY19-T1 & T2 + V4.4 (Manuscripts 4, 10, 11, 12, 13, 14) runtime search extension
+/// (kept strictly off for `search_mode <= 3`).
+/// V4.5-U1: Exact finite-gold multi-reroll Bellman optimal stopping DP for `Phase::FamRuleSuggest`.
+/// Given `probs[i]`, post-first-reroll accept utilities `utils[i]`, each proposal's own next-reroll
+/// cost `costs[i]`, remaining coins after the first reroll `coins_after_first`, local marginal
+/// coin opportunity cost `coin_slope >= 0`, and `max_extra_steps` additional rerolls allowed:
+/// solves `V_step = sum_i p_i * max(U_i, V_{step-1} - coin_slope * costs[i])` when affordable.
+pub fn exact_fam_reroll_bellman(
+    probs: &[f32],
+    utils: &[f32],
+    costs: &[i32],
+    coins_after_first: i32,
+    coin_slope: f32,
+    max_extra_steps: usize,
+) -> f32 {
+    if probs.is_empty() || probs.len() != utils.len() || probs.len() != costs.len() {
+        return 0.0;
+    }
+    let mut v: f32 = probs.iter().zip(utils).map(|(&p, &u)| p * u).sum();
+    if max_extra_steps == 0 || coins_after_first <= 0 {
+        return v;
+    }
+    let slope = coin_slope.max(0.0);
+    for _ in 0..max_extra_steps {
+        let mut v_next = 0.0f32;
+        for i in 0..probs.len() {
+            let c_i = costs[i].max(0);
+            let cont = if coins_after_first >= c_i {
+                v - slope * (c_i as f32)
+            } else {
+                f32::NEG_INFINITY
+            };
+            v_next += probs[i] * utils[i].max(cont);
+        }
+        if (v_next - v).abs() <= 1e-6 {
+            v = v_next;
+            break;
+        }
+        v = v_next;
+    }
+    v
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct V43Opt {
     pub deep_early: bool,
     pub lam_lp0: f32,
     pub lam_lp1: f32,
     pub lam_lp2: f32,
+    /// V4.4-U1 (Manuscripts 10, 11, 14): zero root asymmetric-slot omission & complementary
+    /// tactical coverage in critical TrickPhase states (R1..=14, LP==0, R98..=99).
+    pub complementary_coverage: bool,
+    /// V4.4-U2 (Manuscripts 12, 13): cross-step persistent K-Critic ensemble leaf cache
+    /// (bit-identical FP32 reuse across turns/tricks within an episode).
+    pub ensemble_leaf_cache: bool,
+    /// V4.4-U3 (Manuscript 4 + THEORY19-T2): all-pairs relative-value-span pairwise-diff LCB
+    /// challenger tournament after the incumbent `pol` safety gate (cancels `pol` noise).
+    pub all_pairs_lcb: bool,
+    /// V4.4-U4: max round for Turn-3 deep early settlement (11 = V4.3 default, 14 = R1-R14).
+    pub deep_early_max_round: usize,
+    /// V4.4-U4b: Turn-2 and Turn-3 frontier caps under `deep_early` (V4.3 defaults: 32, 20).
+    pub turn2_frontier_cap: usize,
+    pub turn3_frontier_cap: usize,
+    /// V4.5 upgrades:
+    /// - U1: Exact multi-reroll Bellman DP for `FamRuleSuggest` (with local coin shadow price)
+    /// - U2: Disable early-round `BoardReroll` fast-exit & ensemble free-reroll Bellman DP
+    /// - U3: Full K-Critic ensemble conservative LCB scoring in `SoulShop`
+    /// - U4: Probability-weighted frontier ranking + R1-R9 crisis Turn-4 intra-round settlement
+    pub v45_upgrades: bool,
 }
 
 impl Default for V43Opt {
@@ -376,6 +438,41 @@ impl Default for V43Opt {
             lam_lp0: 0.8,
             lam_lp1: 0.5,
             lam_lp2: 0.0,
+            complementary_coverage: false,
+            ensemble_leaf_cache: false,
+            all_pairs_lcb: false,
+            deep_early_max_round: 11,
+            turn2_frontier_cap: 32,
+            turn3_frontier_cap: 20,
+            v45_upgrades: false,
+        }
+    }
+}
+
+impl V43Opt {
+    /// Full V4.4 preset combining THEORY19-T1/T2 with Manuscripts 4, 10-14 upgrades.
+    pub fn v44_full() -> Self {
+        Self {
+            deep_early: true,
+            lam_lp0: 0.8,
+            lam_lp1: 0.5,
+            lam_lp2: 0.0,
+            complementary_coverage: true,
+            ensemble_leaf_cache: true,
+            all_pairs_lcb: true,
+            deep_early_max_round: 14,
+            turn2_frontier_cap: 48,
+            turn3_frontier_cap: 28,
+            v45_upgrades: false,
+        }
+    }
+
+    /// Full V4.5 preset adding FamRule multi-reroll Bellman DP, early BoardReroll guard,
+    /// SoulShop K-Critic LCB, probability-weighted frontier retention, and R1-R9 crisis Turn-4.
+    pub fn v45_full() -> Self {
+        Self {
+            v45_upgrades: true,
+            ..Self::v44_full()
         }
     }
 }
@@ -386,6 +483,8 @@ thread_local! {
 }
 fn v4_ctx() -> Option<V4Root> { V4.with(|c| c.get()) }
 fn v43_opt() -> Option<V43Opt> { V43.with(|c| c.get()) }
+#[inline]
+fn v45_active() -> bool { v43_opt().is_some_and(|o| o.v45_upgrades) }
 struct RestoreV4(Option<V4Root>);
 impl Drop for RestoreV4 {
     fn drop(&mut self) { V4.with(|c| c.set(self.0)); }
@@ -407,9 +506,9 @@ fn v4_tau(gap: f32, r: f32, w: f32) -> Option<f32> {
     }
 }
 fn budget(st: &ChallengeState, obs: &[f32], p: f32, r: f32) -> u8 {
-    // THEORY19-T1 (V4.3 deep_early): escalate ALL R1-R11 states to L2 (H=2..3 intra-round lookahead)
-    // since 100% of remaining 512-ep blind failures occur in R1-R11 while R15-R99 is 100.0% solved.
-    if v43_opt().is_some_and(|o| o.deep_early) && st.round <= 11 {
+    // THEORY19-T1 / V4.4-U4: escalate ALL R1..=deep_early_max_round states to L2 (H=2..3 lookahead)
+    // since 100% of remaining 512-ep blind failures occur in early rounds while R15-R99 is 100.0% solved.
+    if v43_opt().is_some_and(|o| o.deep_early && st.round <= o.deep_early_max_round) {
         return 2;
     }
     // V4.2: escalate ALL R1-R14 bust-risk roots to L2 (H=2 lookahead) since >96% of failures
@@ -540,6 +639,7 @@ struct RootCtx {
     charge_bust: bool,
     crn: u64,
     trip_death_chance: f32,
+    root_crisis: bool,
 }
 
 impl RootCtx {
@@ -555,6 +655,8 @@ impl RootCtx {
             charge_bust: true,
             crn: state.root_crn_seed(),
             trip_death_chance: data.trip_death_chance.clamp(0.0, 1.0),
+            root_crisis: state.lp <= 0
+                || (state.round <= 9 && state.player_alcohol_max - state.player_alcohol <= 8),
         }
     }
 
@@ -669,6 +771,9 @@ type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<IdentityHasher>>;
 pub struct LeafCache {
     map: FastHashMap<u128, [f32; 5]>,
     actor_map: FastHashMap<u128, [f32; NUM_ACTIONS]>,
+    ens_k: usize,
+    ens_map: FastHashMap<u128, usize>,
+    ens_slab: Vec<[f32; 6]>,
     miss_obs: Vec<f32>,
     miss_keys: Vec<u128>,
     miss_map: FastHashMap<u128, usize>,
@@ -685,6 +790,8 @@ pub struct LeafCache {
     a_miss_lp: Vec<f32>,
     pub hits: usize,
     pub total: usize,
+    pub ens_hits: usize,
+    pub ens_total: usize,
 }
 
 impl LeafCache {
@@ -692,6 +799,9 @@ impl LeafCache {
         Self {
             map: FastHashMap::with_capacity_and_hasher(1024, BuildHasherDefault::default()),
             actor_map: FastHashMap::with_capacity_and_hasher(512, BuildHasherDefault::default()),
+            ens_k: 0,
+            ens_map: FastHashMap::with_capacity_and_hasher(1024, BuildHasherDefault::default()),
+            ens_slab: Vec::new(),
             miss_obs: Vec::new(),
             miss_keys: Vec::new(),
             miss_map: FastHashMap::with_capacity_and_hasher(128, BuildHasherDefault::default()),
@@ -708,6 +818,8 @@ impl LeafCache {
             a_miss_lp: Vec::new(),
             hits: 0,
             total: 0,
+            ens_hits: 0,
+            ens_total: 0,
         }
     }
 }
@@ -996,6 +1108,33 @@ pub fn advise_cached<B: SearchBackend>(
     }
 }
 
+/// Runs V4.5 single-model Expectimax search (LP-conditional gamma + R1-R11 deep early +
+/// FamRule multi-reroll Bellman DP + early BoardReroll guard + R1-R9 crisis Turn-4 sweep +
+/// lossless DAG frontier dedup) for the live Steam advisor Mod (`pukey_helper.dll`).
+pub fn advise_v45_cached<B: SearchBackend>(
+    data: &GameData,
+    backend: B,
+    state: &ChallengeState,
+    cache: &mut LeafCache,
+) -> SearchAdvice {
+    let root = V4Root {
+        lp: state.lp,
+        level: 2,
+        gamma: state.gamma_at_entry(true),
+        gap: 0.0,
+        radius: 0.05,
+        force_l2: false,
+    };
+    let _v4_restore = RestoreV4(V4.with(|c| c.replace(Some(root))));
+    let opt = V43Opt {
+        deep_early: true,
+        v45_upgrades: true,
+        ..V43Opt::default()
+    };
+    let _v43_restore = RestoreV43(V43.with(|c| c.replace(Some(opt))));
+    advise_cached(data, backend, state, cache)
+}
+
 fn select_action_internal<B: SearchBackend>(
     data: &GameData,
     backend: B,
@@ -1239,7 +1378,7 @@ fn terminal_or_outcome_node(
 /// Gate for adaptive Turn `t+1` lookahead on last-life, immediate-danger, lethal-range, or Doping states.
 #[inline]
 fn should_expand_second_turn(state: &ChallengeState) -> bool {
-    if v43_opt().is_some_and(|o| o.deep_early) && state.round <= 11 {
+    if v43_opt().is_some_and(|o| o.deep_early && state.round <= o.deep_early_max_round) {
         return true;
     }
     if let Some(c) = v4_ctx() {
@@ -1290,6 +1429,7 @@ struct FrontierItem {
     slot_id: usize,
     state: ChallengeState,
     prev_act: Option<usize>,
+    weight: f32,
 }
 
 #[inline]
@@ -1299,16 +1439,17 @@ fn reserve_frontier(
     root_idx: usize,
     state: ChallengeState,
 ) -> SearchNode {
-    reserve_frontier_with_prev(queue, frontier_nodes, root_idx, state, None)
+    reserve_frontier_weighted(queue, frontier_nodes, root_idx, state, None, 1.0)
 }
 
 #[inline]
-fn reserve_frontier_with_prev(
+fn reserve_frontier_weighted(
     queue: &mut Vec<FrontierItem>,
     frontier_nodes: &mut Vec<SearchNode>,
     root_idx: usize,
     state: ChallengeState,
     prev_act: Option<usize>,
+    weight: f32,
 ) -> SearchNode {
     let slot_id = frontier_nodes.len();
     frontier_nodes.push(SearchNode::Placeholder);
@@ -1317,6 +1458,7 @@ fn reserve_frontier_with_prev(
         slot_id,
         state,
         prev_act,
+        weight,
     });
     SearchNode::Frontier(slot_id)
 }
@@ -1415,6 +1557,25 @@ fn trick_root_candidates(
     legal.sort_by(|&a, &b| lp[b].total_cmp(&lp[a]));
     let dedup = filter_symmetric_trick_actions(state, &legal);
 
+    // V4.4-U1 (Manuscripts 10, 11, 14): exact zero root candidate omission (`R_omit_root == 0`)
+    // in high-risk regimes (R1-R14, LP==0, R98-99) — retain EVERY symmetry-inequivalent legal
+    // action (excluding guaranteed CoolOff self-destruct when another legal action exists).
+    if v43_opt().is_some_and(|o| o.complementary_coverage)
+        && (state.round <= 14 || state.lp <= 0 || state.round >= 98)
+    {
+        let cool_act = Action::UseCoolOff.to_index();
+        let cool_fatal = state.cool_off_would_self_destruct(data);
+        let filtered: Vec<usize> = dedup
+            .iter()
+            .copied()
+            .filter(|&a| !(cool_fatal && a == cool_act))
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+        return dedup;
+    }
+
     let mut out: Vec<usize> = dedup.iter().copied().take(4).collect();
     let mut maybe_push = |a: usize| {
         if mask[a] && !out.contains(&a) {
@@ -1463,7 +1624,9 @@ fn trick_inner_candidates(
     legal.sort_by(|&a, &b| lp[b].total_cmp(&lp[a]));
     let dedup = filter_symmetric_trick_actions(state, &legal);
 
-    let mut out: Vec<usize> = dedup.into_iter().take(2).collect();
+    let v44_cov = v43_opt().is_some_and(|o| o.complementary_coverage)
+        && (state.round <= 14 || state.lp <= 0 || state.round >= 98);
+    let mut out: Vec<usize> = dedup.into_iter().take(if v44_cov { 3 } else { 2 }).collect();
     let mut maybe_push = |a: usize| {
         if mask[a] && (!is_last_ply || a != reset_act) && !out.contains(&a) {
             out.push(a);
@@ -1475,6 +1638,24 @@ fn trick_inner_candidates(
     maybe_push(Action::UseBellOfConfusion.to_index());
     if let Some(a) = best_slot_in_range(mask, lp, 12..15) {
         maybe_push(a);
+    }
+    if v44_cov {
+        // V4.4-U1: preserve complementary tactical families on inner plies (info/tempo/reset/defense)
+        // so multi-step rescue combos cannot be silently pruned before ensemble evaluation.
+        maybe_push(Action::UseDoubleFist.to_index());
+        maybe_push(Action::UseDoping.to_index());
+        maybe_push(Action::UsePukeyKiss.to_index());
+        if !is_last_ply {
+            maybe_push(reset_act);
+        }
+        if !state.cool_off_would_self_destruct(data) {
+            maybe_push(Action::UseCoolOff.to_index());
+        }
+        for r in [9..12, 15..18, 18..21, 21..24] {
+            if let Some(a) = best_slot_in_range(mask, lp, r) {
+                maybe_push(a);
+            }
+        }
     }
 
     let (min_bust, max_bust) = board_bust_risk(obs);
@@ -1595,11 +1776,13 @@ fn post_cheer_node(
             {
                 term
             } else if b_st.phase == Phase::TrickPhase {
-                reserve_frontier(
+                reserve_frontier_weighted(
                     &mut bufs.turn2_queue,
                     &mut bufs.frontier_nodes,
                     root_idx,
                     b_st,
+                    None,
+                    p2,
                 )
             } else {
                 push_leaf(turn2_ctx, &mut bufs.leaf_states, b_st)
@@ -1772,7 +1955,50 @@ fn resolve_trick_frontiers<B: SearchBackend>(
         }
         let is_last_ply = ply + 1 == max_extra_plies;
         let ply_turn2 = enable_turn2;
+        // V4.5-U5a (Manuscript 13 + Transposition DAG): 100% bit-exact lossless tree-internal
+        // frontier deduplication BEFORE `frontier_cap` truncation. Any two items at the same
+        // ply with identical deterministic state (`eq_ignoring_rng`) and identical `prev_act`
+        // produce bit-identical subtrees; redirect duplicates to the canonical slot and sum
+        // their probability mass so `frontier_cap` serves strictly unique states.
+        if v45_active() && current_queue.len() > 1 {
+            let mut dedup_q: Vec<FrontierItem> = Vec::with_capacity(current_queue.len());
+            let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(current_queue.len());
+            for item in current_queue {
+                let st = &item.state;
+                let bk = ((st.round as u64) << 52)
+                    ^ ((st.turn_in_round as u64) << 44)
+                    ^ ((st.player_alcohol as u32 as u64) << 32)
+                    ^ ((st.fam_alcohol as u32 as u64) << 20)
+                    ^ ((st.coins as u32 as u64) << 8)
+                    ^ ((st.hand.len() as u64) << 3)
+                    ^ (st.lp as u32 as u64)
+                    ^ (item.prev_act.map_or(0xFFu64, |a| a as u64).wrapping_mul(0x9e37_79b9));
+                let entry = buckets.entry(bk).or_default();
+                let mut merged = false;
+                for &idx in entry.iter() {
+                    if dedup_q[idx].prev_act == item.prev_act
+                        && dedup_q[idx].state.eq_ignoring_rng(&item.state)
+                    {
+                        bufs.frontier_nodes[item.slot_id] = SearchNode::Frontier(dedup_q[idx].slot_id);
+                        dedup_q[idx].weight += item.weight;
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    let idx = dedup_q.len();
+                    dedup_q.push(item);
+                    entry.push(idx);
+                }
+            }
+            current_queue = dedup_q;
+        }
         if current_queue.len() > frontier_cap {
+            if v45_active() {
+                // V4.5-U4a (Manuscripts 4 & 13): preserve highest probability-mass frontiers per root
+                // before round-robin truncation so fringe 1% branches never displace core mass.
+                current_queue.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+            }
             let max_root = current_queue
                 .iter()
                 .map(|it| it.root_idx)
@@ -1906,12 +2132,13 @@ fn resolve_trick_frontiers<B: SearchBackend>(
                         if is_last_ply {
                             close_trick_by_end(data, &next_st, ctx, item.root_idx, ply_turn2, bufs)
                         } else {
-                            reserve_frontier_with_prev(
+                            reserve_frontier_weighted(
                                 &mut next_queue,
                                 &mut bufs.frontier_nodes,
                                 item.root_idx,
                                 next_st,
                                 Some(act),
+                                item.weight * prob,
                             )
                         }
                     } else {
@@ -1957,17 +2184,19 @@ fn resolve_turn2_frontiers<B: SearchBackend>(
     };
     bufs.frontier_queue = std::mem::take(&mut bufs.turn2_queue);
     let m = current_math_ctx();
-    let v43_early = v43_opt().is_some_and(|o| o.deep_early) && ctx.round <= 11;
-    let (t2_plies, t2_frontier, enable_t3) = if v43_early {
-        // THEORY19-T1: expand R1-R11 Turn 2 (2 plies, cap 32) and queue still-unsettled states for Turn 3.
-        (2usize, 32usize, true)
+    let opt_v43 = v43_opt();
+    let v43_early = opt_v43.is_some_and(|o| o.deep_early && ctx.round <= o.deep_early_max_round);
+    let (t2_plies, t2_frontier, enable_t3, t3_frontier) = if v43_early {
+        let o = opt_v43.unwrap();
+        // THEORY19-T1 / V4.4-U4: expand early-round Turn 2 (2 plies) and queue unsettled states for Turn 3.
+        (2usize, o.turn2_frontier_cap.max(16), true, o.turn3_frontier_cap.max(12))
     } else if v4_ctx().is_some_and(|c| c.force_l2) && ctx.round <= 14 {
         // V4.2 offline R1-R14 pre-death hindsight replay: deep 2-ply H=2 lookahead bounded by 12-bit pruning.
-        (2usize, 20usize, false)
+        (2usize, 20usize, false, 20usize)
     } else if v4_ctx().is_some_and(|c| c.level == 2) || (m.active && (m.round <= 9 || m.lp <= 0)) {
-        (MAX_TURN2_TRICK_PLIES, 24usize, false)
+        (MAX_TURN2_TRICK_PLIES, 24usize, false, 20usize)
     } else {
-        (MAX_TURN2_TRICK_PLIES, MAX_TURN2_FRONTIER, false)
+        (MAX_TURN2_TRICK_PLIES, MAX_TURN2_FRONTIER, false, 20usize)
     };
     resolve_trick_frontiers(
         data,
@@ -1980,7 +2209,10 @@ fn resolve_turn2_frontiers<B: SearchBackend>(
         cache,
     );
     if enable_t3 && !bufs.turn2_queue.is_empty() {
-        // THEORY19-T1: Turn-3 intra-round settlement sweep (guaranteed finite; enable_turn2=false).
+        // THEORY19-T1 / V4.4-U4 / V4.5-U4b: Turn-3 intra-round settlement sweep.
+        // In V4.5 R1-R9 crisis states (LP==0 or near-bust), escalate Turn 3 to 2 plies and
+        // run a bounded Turn-4 settlement sweep (cap 16, 1 ply) so early rounds settle cleanly.
+        let v45_t4 = v45_active() && ctx.round <= 9 && ctx.root_crisis;
         let turn3_ctx = RootCtx {
             turns_elapsed: turn2_ctx.turns_elapsed + 1,
             charge_bust: false,
@@ -1988,7 +2220,26 @@ fn resolve_turn2_frontiers<B: SearchBackend>(
             ..ctx
         };
         bufs.frontier_queue = std::mem::take(&mut bufs.turn2_queue);
-        resolve_trick_frontiers(data, backend, turn3_ctx, 1, 20, false, bufs, cache);
+        resolve_trick_frontiers(
+            data,
+            backend,
+            turn3_ctx,
+            if v45_t4 { 2 } else { 1 },
+            t3_frontier,
+            v45_t4,
+            bufs,
+            cache,
+        );
+        if v45_t4 && !bufs.turn2_queue.is_empty() {
+            let turn4_ctx = RootCtx {
+                turns_elapsed: turn3_ctx.turns_elapsed + 1,
+                charge_bust: false,
+                crn: ctx.crn ^ 0x9e37_79b9_0000_0004,
+                ..ctx
+            };
+            bufs.frontier_queue = std::mem::take(&mut bufs.turn2_queue);
+            resolve_trick_frontiers(data, backend, turn4_ctx, 1, 16, false, bufs, cache);
+        }
     }
 }
 
@@ -2060,12 +2311,13 @@ fn search_trick_phase<B: SearchBackend>(
             {
                 term
             } else if next_st.phase == Phase::TrickPhase {
-                reserve_frontier_with_prev(
+                reserve_frontier_weighted(
                     &mut bufs.frontier_queue,
                     &mut bufs.frontier_nodes,
                     root_idx,
                     next_st,
                     Some(act),
+                    prob,
                 )
             } else if next_st.phase == Phase::SelectGlass {
                 expand_glass_decision(data, &next_st, 1, ctx, root_idx, enable_turn2, &mut bufs)
@@ -2118,10 +2370,11 @@ fn search_board_reroll<B: SearchBackend>(
     let accept_act = Action::AcceptBoard.to_index();
     let reroll_act = Action::RerollBoard.to_index();
 
-    // Heuristic eval-only fast-exit (disabled during distillation): skip paid reroll tree
-    // expansion when policy confidence on AcceptBoard exceeds ~80% (`exp(-0.22)`) and the
-    // accepted board has zero bust probability across all 2-ply trick escapes.
-    if allow_fast_exit && state.free_changes_left == 0 && lp[accept_act] > -0.22 {
+    // Heuristic eval-only fast-exit (disabled during distillation and disabled in V4.5 early/LP=0
+    // regimes where accepting a passive low-value zero-bust board causes lethal Turn 2-4 snowballs).
+    let allow_v45_fast = !(v45_active()
+        && v43_opt().is_some_and(|o| state.round <= o.deep_early_max_round || state.lp <= 0));
+    if allow_fast_exit && allow_v45_fast && state.free_changes_left == 0 && lp[accept_act] > -0.22 {
         let mut fast_bufs = SearchTreeBufs::default();
         let acc_branches = state.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
         let (_, acc_st) = acc_branches.into_iter().next().expect("AcceptBoard branch");
@@ -2180,6 +2433,58 @@ fn search_board_reroll<B: SearchBackend>(
             &mut bufs,
             cache,
         );
+        // V4.5-U2b: under K-Critic ensemble, run exact free-reroll Bellman DP per critic with
+        // locked stopping policy and pass to conservative pairwise-difference LCB selection.
+        if v45_active() && trace.is_none() && backend.ensemble_k() > 1 {
+            let opt = v43_opt().unwrap();
+            let k = backend.ensemble_k();
+            let model_leaves = eval_leaves_batch_ensemble(
+                data,
+                backend,
+                &bufs.leaf_states,
+                k,
+                cache,
+                opt.ensemble_leaf_cache,
+            );
+            let (acc_mean, acc_per) =
+                eval_tree_locked_ensemble(&acc_node, &model_leaves, &bufs.frontier_nodes, ctx.w_bust);
+            let acc_u: Vec<f32> = acc_per.iter().map(|e| e.utility(ctx.w_bust)).collect();
+            let probs: Vec<f32> = rer_outcomes.iter().map(|(p, _, _)| *p).collect();
+            let mut mean_utils = Vec::with_capacity(rer_outcomes.len());
+            let mut per_utils = vec![Vec::with_capacity(rer_outcomes.len()); k];
+            let mut mean_evs = Vec::with_capacity(rer_outcomes.len());
+            for (_, r1, node) in &rer_outcomes {
+                let (mut mev, pevs) =
+                    eval_tree_locked_ensemble(node, &model_leaves, &bufs.frontier_nodes, ctx.w_bust);
+                mev.v_rounds += *r1;
+                mean_utils.push(mev.utility(ctx.w_bust));
+                mean_evs.push(mev);
+                for (m, mut pev) in pevs.into_iter().enumerate() {
+                    pev.v_rounds += *r1;
+                    per_utils[m].push(pev.utility(ctx.w_bust));
+                }
+            }
+            let rer_u_per: Vec<f32> = (0..k)
+                .map(|m| exact_free_reroll_bellman(&probs, &per_utils[m], state.free_changes_left as usize))
+                .collect();
+            let mut rer_mean = acc_mean;
+            if !mean_evs.is_empty() {
+                let target_u =
+                    exact_free_reroll_bellman(&probs, &mean_utils, state.free_changes_left as usize);
+                rer_mean = mean_evs[0];
+                let du = target_u - rer_mean.utility(ctx.w_bust);
+                rer_mean.v_rounds += du;
+            }
+            return select_ensemble_from_dedup(
+                state,
+                ctx,
+                mask,
+                lp,
+                vec![(accept_act, acc_mean, acc_u), (reroll_act, rer_mean, rer_u_per)],
+                k,
+                opt,
+            );
+        }
         let leaves = eval_leaves_batch(data, backend, &bufs.leaf_states, cache);
         let acc_ev = eval_tree(&acc_node, &leaves, &bufs.frontier_nodes, ctx.w_bust);
         let eval_outcomes: Vec<(f32, TreeEval)> = rer_outcomes
@@ -2313,8 +2618,193 @@ fn search_fam_rule_suggest<B: SearchBackend>(
     }
     let acc_node = SearchNode::Chance(acc_children);
 
-    // ChangeFamRule -> analytical top-6 proposals (`root_idx = 1 + p_idx`) -> SAME AcceptFamRule + 4-pattern + 2 trick plies!
-    let proposals = state.belief_fam_change_branches(data, ctx.crn, FAM_CHANGE_TOP_K);
+    // ChangeFamRule -> analytical top-K proposals (`root_idx = 1 + p_idx`) -> SAME AcceptFamRule + 4-pattern + 2 trick plies!
+    let top_k = if v45_active() { 8 } else { FAM_CHANGE_TOP_K };
+    let proposals = state.belief_fam_change_branches(data, ctx.crn, top_k);
+
+    if v45_active() && trace.is_none() && !proposals.is_empty() {
+        // V4.5-U1: Exact finite-gold multi-reroll Bellman optimal stopping DP for FamRuleSuggest
+        // (absorbs Dionysus `offerV` multi-reroll insight + local coin shadow price probe).
+        let coins_after_1 = proposals[0].1.coins;
+        let mut prop_probs = Vec::with_capacity(proposals.len());
+        let mut prop_costs = Vec::with_capacity(proposals.len());
+        let mut prop_nodes = Vec::with_capacity(proposals.len());
+        let mut min_pos_cost = i32::MAX;
+        for (p_idx, (prob, pst)) in proposals.iter().enumerate() {
+            let c_i = pst.current_fam_change_cost();
+            if c_i > 0 && c_i < min_pos_cost {
+                min_pos_cost = c_i;
+            }
+            prop_probs.push(*prob);
+            prop_costs.push(c_i);
+            let r1 = state.transition_round_reward(pst);
+            let sub_accept = pst.belief_fam_accept_branches(data, ctx.crn, 0x3333);
+            let mut sub_ch = Vec::with_capacity(sub_accept.len());
+            for (p2, b_st) in sub_accept {
+                let (r2, node) = advance_to_trick_frontier(data, pst, b_st, ctx, 1 + p_idx, &mut bufs);
+                sub_ch.push((p2, r2, node));
+            }
+            prop_nodes.push((r1, SearchNode::Chance(sub_ch)));
+        }
+        let max_extra = if min_pos_cost < i32::MAX && coins_after_1 >= min_pos_cost {
+            ((coins_after_1 / min_pos_cost.max(1)) as usize).min(4)
+        } else {
+            0
+        };
+        // 1 extra coin-shadow probe on proposal 0 to measure exact local marginal utility per coin.
+        let mut probe_info: Option<(i32, f32, SearchNode)> = None;
+        if max_extra > 0 {
+            let probe_cost = prop_costs[0].max(min_pos_cost).min(coins_after_1);
+            if probe_cost > 0 {
+                let mut pst_low = proposals[0].1.clone();
+                pst_low.coins = (pst_low.coins - probe_cost).max(0);
+                let r1 = state.transition_round_reward(&pst_low);
+                let sub_accept = pst_low.belief_fam_accept_branches(data, ctx.crn, 0x3333);
+                let mut sub_ch = Vec::with_capacity(sub_accept.len());
+                for (p2, b_st) in sub_accept {
+                    let (r2, node) = advance_to_trick_frontier(
+                        data,
+                        &pst_low,
+                        b_st,
+                        ctx,
+                        1 + proposals.len(),
+                        &mut bufs,
+                    );
+                    sub_ch.push((p2, r2, node));
+                }
+                probe_info = Some((probe_cost, r1, SearchNode::Chance(sub_ch)));
+            }
+        }
+        resolve_trick_frontiers(
+            data,
+            backend,
+            ctx,
+            MAX_LOOKAHEAD_TRICK_PLIES,
+            MAX_TRICK_FRONTIER_PER_PLY,
+            false,
+            &mut bufs,
+            cache,
+        );
+        if backend.ensemble_k() > 1 {
+            let opt = v43_opt().unwrap();
+            let k = backend.ensemble_k();
+            let model_leaves = eval_leaves_batch_ensemble(
+                data,
+                backend,
+                &bufs.leaf_states,
+                k,
+                cache,
+                opt.ensemble_leaf_cache,
+            );
+            let (acc_mean, acc_per) =
+                eval_tree_locked_ensemble(&acc_node, &model_leaves, &bufs.frontier_nodes, ctx.w_bust);
+            let acc_u: Vec<f32> = acc_per.iter().map(|e| e.utility(ctx.w_bust)).collect();
+            let mut mean_utils = Vec::with_capacity(prop_nodes.len());
+            let mut per_utils = vec![Vec::with_capacity(prop_nodes.len()); k];
+            let mut mean_ev0 = acc_mean;
+            for (idx, (r1, node)) in prop_nodes.iter().enumerate() {
+                let (mut mev, pevs) =
+                    eval_tree_locked_ensemble(node, &model_leaves, &bufs.frontier_nodes, ctx.w_bust);
+                mev.v_rounds += *r1;
+                if idx == 0 {
+                    mean_ev0 = mev;
+                }
+                mean_utils.push(mev.utility(ctx.w_bust));
+                for (m, mut pev) in pevs.into_iter().enumerate() {
+                    pev.v_rounds += *r1;
+                    per_utils[m].push(pev.utility(ctx.w_bust));
+                }
+            }
+            let mut mean_slope = 0.0f32;
+            let mut per_slope = vec![0.0f32; k];
+            if let Some((pcost, pr1, pnode)) = probe_info {
+                let (mut pmev, ppevs) =
+                    eval_tree_locked_ensemble(&pnode, &model_leaves, &bufs.frontier_nodes, ctx.w_bust);
+                pmev.v_rounds += pr1;
+                mean_slope = ((mean_utils[0] - pmev.utility(ctx.w_bust)) / (pcost as f32)).max(0.0);
+                for (m, mut pev) in ppevs.into_iter().enumerate() {
+                    pev.v_rounds += pr1;
+                    per_slope[m] = ((per_utils[m][0] - pev.utility(ctx.w_bust)) / (pcost as f32)).max(0.0);
+                }
+            }
+            let chg_u_per: Vec<f32> = (0..k)
+                .map(|m| {
+                    exact_fam_reroll_bellman(
+                        &prop_probs,
+                        &per_utils[m],
+                        &prop_costs,
+                        coins_after_1,
+                        per_slope[m],
+                        max_extra,
+                    )
+                })
+                .collect();
+            let chg_mean_u = exact_fam_reroll_bellman(
+                &prop_probs,
+                &mean_utils,
+                &prop_costs,
+                coins_after_1,
+                mean_slope,
+                max_extra,
+            );
+            let mut chg_mean = mean_ev0;
+            chg_mean.v_rounds += chg_mean_u - chg_mean.utility(ctx.w_bust);
+            return select_ensemble_from_dedup(
+                state,
+                ctx,
+                mask,
+                lp,
+                vec![(accept_act, acc_mean, acc_u), (change_act, chg_mean, chg_u_per)],
+                k,
+                opt,
+            );
+        } else {
+            let leaves = eval_leaves_batch(data, backend, &bufs.leaf_states, cache);
+            let acc_ev = eval_tree(&acc_node, &leaves, &bufs.frontier_nodes, ctx.w_bust);
+            let mut prop_utils = Vec::with_capacity(prop_nodes.len());
+            let mut chg_base_ev = TreeEval::default();
+            for ((r1, node), &p) in prop_nodes.iter().zip(&prop_probs) {
+                let mut ev = eval_tree(node, &leaves, &bufs.frontier_nodes, ctx.w_bust);
+                ev.v_rounds += *r1;
+                prop_utils.push(ev.utility(ctx.w_bust));
+                chg_base_ev.p_end05 += p * ev.p_end05;
+                chg_base_ev.bust += p * ev.bust;
+                chg_base_ev.v_round += p * ev.v_round;
+                chg_base_ev.v_rounds += p * ev.v_rounds;
+                chg_base_ev.p_clear += p * ev.p_clear;
+                chg_base_ev.p_nd += p * ev.p_nd;
+            }
+            let slope = if let Some((pcost, pr1, pnode)) = probe_info {
+                let mut pev = eval_tree(&pnode, &leaves, &bufs.frontier_nodes, ctx.w_bust);
+                pev.v_rounds += pr1;
+                ((prop_utils[0] - pev.utility(ctx.w_bust)) / (pcost as f32)).max(0.0)
+            } else {
+                0.0
+            };
+            let bellman_u = exact_fam_reroll_bellman(
+                &prop_probs,
+                &prop_utils,
+                &prop_costs,
+                coins_after_1,
+                slope,
+                max_extra,
+            );
+            let mut chg_ev = chg_base_ev;
+            let base_u = chg_base_ev.utility(ctx.w_bust);
+            if bellman_u > base_u {
+                chg_ev.v_rounds += bellman_u - base_u;
+            }
+            return build_search_policy_traced(
+                state,
+                mask,
+                lp,
+                &[(accept_act, acc_ev), (change_act, chg_ev)],
+                ctx.w_bust,
+                None,
+            );
+        }
+    }
+
     let mut chg_children = Vec::with_capacity(proposals.len());
     for (p_idx, (prob, pst)) in proposals.into_iter().enumerate() {
         let r1 = state.transition_round_reward(&pst);
@@ -2650,14 +3140,10 @@ fn search_discard_excess<B: SearchBackend>(
 }
 
 /// Enumerates all affordable `SoulShop` purchase subset bitmasks `0..8` respecting
-/// `shop_searches_left` and current `coins`.
+/// current `coins` (Ver.1.0.2: buying souls never consumes `shop_searches_left`).
 fn valid_shop_subsets(data: &GameData, state: &ChallengeState) -> Vec<usize> {
-    let max_buys = state.shop_searches_left.max(0) as usize;
     let mut valid_subsets = Vec::with_capacity(8);
     for sub_mask in 0..8usize {
-        if sub_mask.count_ones() as usize > max_buys {
-            continue;
-        }
         let mut valid = true;
         let mut total_cost = 0i32;
         for (slot, offer) in state.shop_offers.iter().enumerate() {
@@ -2752,6 +3238,44 @@ fn search_soul_shop<B: SearchBackend>(
         };
         subset_nodes.push((sub_mask, node));
     }
+    // V4.5-U3: Full K-Critic conservative pairwise-difference LCB scoring in SoulShop.
+    // Evaluates all valid 0..8 subsets across all K critics, locks each action [Buy0, Buy1, Buy2, Leave]
+    // to its mean-optimal undominated subset so every critic compares the exact same purchase plan.
+    if v45_active() && trace.is_none() && backend.ensemble_k() > 1 {
+        let opt = v43_opt().unwrap();
+        let k = backend.ensemble_k();
+        let model_leaves = eval_leaves_batch_ensemble(
+            data,
+            backend,
+            &leaf_states,
+            k,
+            cache,
+            opt.ensemble_leaf_cache,
+        );
+        let mut subset_mean: Vec<(usize, TreeEval)> = Vec::with_capacity(subset_nodes.len());
+        let mut subset_per_u: [Option<Vec<f32>>; 8] = std::array::from_fn(|_| None);
+        for (sub_mask, node) in &subset_nodes {
+            let sub_mask = *sub_mask;
+            let (mean_ev, per_evs) =
+                eval_tree_locked_ensemble(node, &model_leaves, &[], ctx.w_bust);
+            subset_mean.push((sub_mask, mean_ev));
+            subset_per_u[sub_mask] = Some(per_evs.iter().map(|e| e.utility(ctx.w_bust)).collect());
+        }
+        let best_sub = assign_undominated_shop_credits_with_mask(&subset_mean, ctx.w_bust);
+        let mut dedup: Vec<(usize, TreeEval, Vec<f32>)> = Vec::with_capacity(4);
+        for (slot, entry) in best_sub.iter().enumerate() {
+            let act = 44 + slot;
+            if root_mask[act]
+                && let Some((sub_mask, ev)) = *entry
+                && let Some(ref pu) = subset_per_u[sub_mask]
+            {
+                dedup.push((act, ev, pu.clone()));
+            }
+        }
+        if !dedup.is_empty() {
+            return select_ensemble_from_dedup(state, ctx, root_mask, lp, dedup, k, opt);
+        }
+    }
     let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
     let subset_evals: Vec<(usize, TreeEval)> = subset_nodes
         .into_iter()
@@ -2790,17 +3314,36 @@ pub(crate) fn assign_undominated_shop_credits(
     subset_evals: &[(usize, TreeEval)],
     w_bust: f32,
 ) -> [Option<TreeEval>; 4] {
-    let mut best_for_action: [Option<TreeEval>; 4] = [None; 4];
+    let with_mask = assign_undominated_shop_credits_with_mask(subset_evals, w_bust);
+    [
+        with_mask[0].map(|(_, e)| e),
+        with_mask[1].map(|(_, e)| e),
+        with_mask[2].map(|(_, e)| e),
+        with_mask[3].map(|(_, e)| e),
+    ]
+}
+
+fn assign_undominated_shop_credits_with_mask(
+    subset_evals: &[(usize, TreeEval)],
+    w_bust: f32,
+) -> [Option<(usize, TreeEval)>; 4] {
+    let mut best_for_action: [Option<(usize, TreeEval)>; 4] = [None; 4];
     let mut mask_u = [f32::NEG_INFINITY; 8];
     for &(sub_mask, ev) in subset_evals {
         mask_u[sub_mask] = ev.utility(w_bust);
     }
+    let upd = |dst: &mut Option<(usize, TreeEval)>, sm: usize, ev: TreeEval| {
+        match *dst {
+            Some((_, cur)) if cur.utility(w_bust) >= ev.utility(w_bust) => {}
+            _ => *dst = Some((sm, ev)),
+        }
+    };
     for &(sub_mask, ev) in subset_evals {
         if sub_mask == 0 {
-            update_max_eval(&mut best_for_action[3], ev, w_bust);
+            upd(&mut best_for_action[3], sub_mask, ev);
         } else if sub_mask.count_ones() == 1 {
             let slot = sub_mask.trailing_zeros() as usize;
-            update_max_eval(&mut best_for_action[slot], ev, w_bust);
+            upd(&mut best_for_action[slot], sub_mask, ev);
         } else {
             let u_s = ev.utility(w_bust);
             let dominated = mask_u
@@ -2811,21 +3354,13 @@ pub(crate) fn assign_undominated_shop_credits(
             if !dominated {
                 for (slot, dst) in best_for_action.iter_mut().take(3).enumerate() {
                     if (sub_mask & (1 << slot)) != 0 {
-                        update_max_eval(dst, ev, w_bust);
+                        upd(dst, sub_mask, ev);
                     }
                 }
             }
         }
     }
     best_for_action
-}
-
-#[inline]
-fn update_max_eval(slot: &mut Option<TreeEval>, ev: TreeEval, w_bust: f32) {
-    match slot {
-        Some(cur) if cur.utility(w_bust) >= ev.utility(w_bust) => {}
-        _ => *slot = Some(ev),
-    }
 }
 
 fn pick_best_eval(evals: &[TreeEval], w_bust: f32) -> TreeEval {
@@ -3250,6 +3785,8 @@ fn eval_leaves_batch_ensemble<B: SearchBackend>(
     backend: B,
     leaves: &[ChallengeState],
     k: usize,
+    cache: &mut LeafCache,
+    use_cache: bool,
 ) -> Vec<LeafEvals> {
     let n = leaves.len();
     let make_empty = || LeafEvals {
@@ -3263,28 +3800,64 @@ fn eval_leaves_batch_ensemble<B: SearchBackend>(
     if n == 0 {
         return out;
     }
-    // Deduplicate identical observations within this root tree before GPU ensemble batching.
+    cache.ens_total += n;
+    if use_cache && (cache.ens_k != k || cache.ens_map.len() >= LEAF_CACHE_CAP) {
+        cache.ens_map.clear();
+        cache.ens_slab.clear();
+        cache.ens_k = k;
+    }
+    // Deduplicate identical observations against persistent cross-step ensemble cache (V4.4-U2,
+    // Manuscripts 12 & 13) AND within this root tree before GPU ensemble batching.
     let mut obs_one = [0.0f32; OBS_DIM];
     let mut uniq_obs: Vec<f32> = Vec::with_capacity(n * OBS_DIM);
+    let mut uniq_keys: Vec<u128> = Vec::with_capacity(n);
     let mut uniq_map: FastHashMap<u128, usize> =
         FastHashMap::with_capacity_and_hasher(n, BuildHasherDefault::default());
-    let mut slot_of: Vec<usize> = Vec::with_capacity(n);
-    for st in leaves {
+    // usize::MAX marks a persistent cache hit already written directly to `out`.
+    let mut slot_of: Vec<usize> = vec![usize::MAX; n];
+    for (i, st) in leaves.iter().enumerate() {
         st.write_obs(data, &mut obs_one);
         let key = obs_hash128(&obs_one);
+        if use_cache && let Some(&base) = cache.ens_map.get(&key) {
+            cache.ens_hits += 1;
+            for m in 0..k {
+                let [v, r, c, d, e05, _] = cache.ens_slab[base + m];
+                out[m].v_rounds[i] = v;
+                out[m].v_round[i] = r;
+                out[m].p_clear[i] = c;
+                out[m].p_nd[i] = d;
+                out[m].p_end05[i] = e05;
+            }
+            continue;
+        }
         if let Some(&slot) = uniq_map.get(&key) {
-            slot_of.push(slot);
+            slot_of[i] = slot;
         } else {
             let slot = uniq_map.len();
             uniq_map.insert(key, slot);
+            uniq_keys.push(key);
             uniq_obs.extend_from_slice(&obs_one);
-            slot_of.push(slot);
+            slot_of[i] = slot;
         }
     }
-    let n_u = uniq_map.len();
+    let n_u = uniq_keys.len();
+    if n_u == 0 {
+        return out;
+    }
     let mut rows = vec![[0.0f32; 6]; n_u * k];
     backend.eval_ensemble_rows(&uniq_obs, n_u, k, &mut rows);
+    if use_cache {
+        for (slot, &key) in uniq_keys.iter().enumerate() {
+            let base = cache.ens_slab.len();
+            let src = slot * k;
+            cache.ens_slab.extend_from_slice(&rows[src..src + k]);
+            cache.ens_map.insert(key, base);
+        }
+    }
     for (i, &slot) in slot_of.iter().enumerate() {
+        if slot == usize::MAX {
+            continue;
+        }
         let base = slot * k;
         for m in 0..k {
             let [v, r, c, d, e05, _] = rows[base + m];
@@ -3299,34 +3872,15 @@ fn eval_leaves_batch_ensemble<B: SearchBackend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pick_best_from_nodes_ensemble<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
+fn select_ensemble_from_dedup(
     state: &ChallengeState,
     ctx: RootCtx,
     mask: &[bool],
     root_lp: &[f32],
-    branches: Vec<(usize, SearchNode)>,
-    leaf_states: Vec<ChallengeState>,
-    frontiers: &[SearchNode],
+    dedup: Vec<(usize, TreeEval, Vec<f32>)>,
+    k: usize,
     opt: V43Opt,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let k = backend.ensemble_k();
-    let model_leaves = eval_leaves_batch_ensemble(data, backend, &leaf_states, k);
-    let mut dedup: Vec<(usize, TreeEval, Vec<f32>)> = Vec::with_capacity(branches.len());
-    for (act, node) in branches {
-        let canon = crate::canonical_member(state, act, mask);
-        let (mean_ev, per_evs) = eval_tree_locked_ensemble(&node, &model_leaves, frontiers, ctx.w_bust);
-        let per_u: Vec<f32> = per_evs.iter().map(|e| e.utility(ctx.w_bust)).collect();
-        let mean_u = mean_ev.utility(ctx.w_bust);
-        if let Some(pos) = dedup.iter().position(|(a, _, _)| *a == canon) {
-            if mean_u > dedup[pos].1.utility(ctx.w_bust) {
-                dedup[pos] = (canon, mean_ev, per_u);
-            }
-        } else {
-            dedup.push((canon, mean_ev, per_u));
-        }
-    }
     if dedup.is_empty() {
         let pol = crate::select_greedy_action_canonical(state, root_lp, mask);
         return (pol, one_hot_action(pol));
@@ -3356,26 +3910,33 @@ fn pick_best_from_nodes_ensemble<B: SearchBackend>(
         _ => opt.lam_lp2,
     };
     let inv_k = 1.0 / (k.max(1) as f32);
+    let pairwise_lcb = |ua: &[f32], ub: &[f32]| -> f32 {
+        let mut mu = 0.0f32;
+        for m in 0..k {
+            mu += (ua[m] - ub[m]) * inv_k;
+        }
+        let mut var = 0.0f32;
+        for m in 0..k {
+            let diff = (ua[m] - ub[m]) - mu;
+            var += diff * diff * inv_k;
+        }
+        mu - lam * var.max(0.0).sqrt()
+    };
     let mut best_act = dedup[ref_pos].0;
     let mut best_rank = 0.0f32;
     let mut best_mean_u = dedup[ref_pos].1.utility(ctx.w_bust);
     let mut ranks = Vec::with_capacity(dedup.len());
+    let mut certified_challengers: Vec<usize> = Vec::new();
     for (idx, (act, mean_ev, per_u)) in dedup.iter().enumerate() {
         let rank = if idx == ref_pos {
             0.0
         } else {
-            let mut mu = 0.0f32;
-            for m in 0..k {
-                mu += (per_u[m] - ref_u[m]) * inv_k;
-            }
-            let mut var = 0.0f32;
-            for m in 0..k {
-                let diff = (per_u[m] - ref_u[m]) - mu;
-                var += diff * diff * inv_k;
-            }
-            mu - lam * var.max(0.0).sqrt()
+            pairwise_lcb(per_u, &ref_u)
         };
         ranks.push(rank);
+        if idx != ref_pos && rank > 1e-6 {
+            certified_challengers.push(idx);
+        }
         let mu_abs = mean_ev.utility(ctx.w_bust);
         if rank > best_rank + 1e-6 || ((rank - best_rank).abs() <= 1e-6 && mu_abs > best_mean_u + 1e-6) {
             best_rank = rank;
@@ -3383,8 +3944,33 @@ fn pick_best_from_nodes_ensemble<B: SearchBackend>(
             best_act = *act;
         }
     }
-    // Construct THEORY17-T2 KL-regularized distillation policy `pi` & record `V4.gap`
-    // while keeping `best_act` 100% bit-exact to the pairwise-difference LCB argmax above.
+    if opt.all_pairs_lcb && certified_challengers.len() >= 2 {
+        let mut tourney_best_idx = certified_challengers[0];
+        let mut tourney_best_min = f32::NEG_INFINITY;
+        let mut tourney_best_mu = f32::NEG_INFINITY;
+        for &ia in &certified_challengers {
+            let mut min_margin = f32::INFINITY;
+            for &ib in &certified_challengers {
+                if ia == ib {
+                    continue;
+                }
+                let margin = pairwise_lcb(&dedup[ia].2, &dedup[ib].2);
+                if margin < min_margin {
+                    min_margin = margin;
+                }
+            }
+            let mu_a = dedup[ia].1.utility(ctx.w_bust);
+            if min_margin > tourney_best_min + 1e-6
+                || ((min_margin - tourney_best_min).abs() <= 1e-6 && mu_a > tourney_best_mu + 1e-6)
+            {
+                tourney_best_min = min_margin;
+                tourney_best_mu = mu_a;
+                tourney_best_idx = ia;
+            }
+        }
+        best_act = dedup[tourney_best_idx].0;
+        best_rank = ranks[tourney_best_idx];
+    }
     if let Some(mut v4c) = v4_ctx() {
         v4c.gap = best_rank.max(0.0);
         V4.with(|c| c.set(Some(v4c)));
@@ -3424,7 +4010,6 @@ fn pick_best_from_nodes_ensemble<B: SearchBackend>(
                 return (best_act, pi);
             }
         } else {
-            // Noise zone (`best_rank <= r_hat`): exact hard prior copy (`KL == 0`) for PVI Actor.
             let mut max_lp = f32::NEG_INFINITY;
             for (i, &ok) in mask.iter().enumerate() {
                 if ok && root_lp[i] > max_lp {
@@ -3454,6 +4039,40 @@ fn pick_best_from_nodes_ensemble<B: SearchBackend>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn pick_best_from_nodes_ensemble<B: SearchBackend>(
+    data: &GameData,
+    backend: B,
+    state: &ChallengeState,
+    ctx: RootCtx,
+    mask: &[bool],
+    root_lp: &[f32],
+    branches: Vec<(usize, SearchNode)>,
+    leaf_states: Vec<ChallengeState>,
+    frontiers: &[SearchNode],
+    cache: &mut LeafCache,
+    opt: V43Opt,
+) -> (usize, [f32; NUM_ACTIONS]) {
+    let k = backend.ensemble_k();
+    let model_leaves =
+        eval_leaves_batch_ensemble(data, backend, &leaf_states, k, cache, opt.ensemble_leaf_cache);
+    let mut dedup: Vec<(usize, TreeEval, Vec<f32>)> = Vec::with_capacity(branches.len());
+    for (act, node) in branches {
+        let canon = crate::canonical_member(state, act, mask);
+        let (mean_ev, per_evs) = eval_tree_locked_ensemble(&node, &model_leaves, frontiers, ctx.w_bust);
+        let per_u: Vec<f32> = per_evs.iter().map(|e| e.utility(ctx.w_bust)).collect();
+        let mean_u = mean_ev.utility(ctx.w_bust);
+        if let Some(pos) = dedup.iter().position(|(a, _, _)| *a == canon) {
+            if mean_u > dedup[pos].1.utility(ctx.w_bust) {
+                dedup[pos] = (canon, mean_ev, per_u);
+            }
+        } else {
+            dedup.push((canon, mean_ev, per_u));
+        }
+    }
+    select_ensemble_from_dedup(state, ctx, mask, root_lp, dedup, k, opt)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pick_best_from_nodes<B: SearchBackend>(
     data: &GameData,
     backend: B,
@@ -3472,7 +4091,7 @@ fn pick_best_from_nodes<B: SearchBackend>(
         && let Some(opt) = v43_opt()
     {
         return pick_best_from_nodes_ensemble(
-            data, backend, state, ctx, mask, root_lp, branches, leaf_states, frontiers, opt,
+            data, backend, state, ctx, mask, root_lp, branches, leaf_states, frontiers, cache, opt,
         );
     }
     let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
@@ -3868,6 +4487,7 @@ mod tests {
             charge_bust: true,
             trip_death_chance: data.trip_death_chance,
             crn: 1,
+            root_crisis: false,
         };
         let mut leaf_states = Vec::new();
         let node = terminal_or_outcome_node(ctx, &st_win, &mut leaf_states).expect("terminal node");
@@ -4521,4 +5141,262 @@ fn test_t17_bellman_reroll_and_t18_trick_no_prune_mask() {
     let (act, pi) = build_search_policy_traced(&st, &mask, &root_lp, &[(2, ev_a), (6, ev_b)], W_BUST_NONFATAL, None);
     assert_eq!(act, 2);
     assert!((pi[2] - 0.5).abs() < 1e-6 && (pi[6] - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn test_v44_complementary_coverage_zero_root_omission() {
+    use pukey_sim::state::{HandBuf, HandCard, TRICK_DEMONS_BLESSING, TRICK_RESETTING_SHOT};
+    let data = GameData::load_embedded().unwrap();
+    let mut st = ChallengeState::new(&data, 123);
+    st.round = 3;
+    st.phase = Phase::TrickPhase;
+    st.player_alcohol = 10;
+    st.player_alcohol_max = 80;
+    st.skill_ranks = [0; pukey_sim::data::NUM_ACTIVE_TRICKS];
+    st.active_fam_rules = 0;
+    st.glass_intact = [true, true, true];
+    st.glass_opened = [true, true, false];
+    // Distinct opened drinks on slots 0 & 1 plus unopened slot 2 => all 3 slots are strictly asymmetric!
+    st.glass_drinks = [0, 1, 2];
+    st.belief = pukey_sim::belief::BoardBelief::from_dealt([0, 1, 2]);
+    st.trick_coin_cost = 0;
+    st.hand = HandBuf::from_slice(&[
+        HandCard { kind: CardKind::Active(TRICK_DEMONS_BLESSING as u8), remain_turns: -1, sealed: false },
+        HandCard { kind: CardKind::Active(TRICK_RESETTING_SHOT as u8), remain_turns: -1, sealed: false },
+    ]);
+    let mut obs = [0.0f32; OBS_DIM];
+    let mut mask = [false; NUM_ACTIONS];
+    let mut lp = [-5.0f32; NUM_ACTIONS];
+    // Give slot 0 high prior, push slot 1, slot 2, and ResettingShot to very low prior.
+    lp[Action::EndTrickPhase.to_index()] = 0.0;
+    lp[12] = -0.1; // DemonsBlessing slot 0
+    lp[13] = -9.0; // DemonsBlessing slot 1 (asymmetric mult=2!)
+    lp[14] = -9.5; // DemonsBlessing slot 2 (asymmetric closed!)
+    lp[Action::UseResettingShot.to_index()] = -9.8;
+    st.write_obs(&data, &mut obs);
+    st.legal_action_mask(&data, &mut mask);
+    assert!(mask[12] && mask[13] && mask[14] && mask[Action::UseResettingShot.to_index()]);
+
+    // Under V4.3 (complementary_coverage=false): low-prior asymmetric slots or ResettingShot get omitted.
+    let _g43 = RestoreV43(V43.with(|c| c.replace(Some(V43Opt { deep_early: true, ..V43Opt::default() }))));
+    let c43 = trick_root_candidates(&data, &st, &obs, &lp, &mask);
+    assert!(!c43.contains(&Action::UseResettingShot.to_index()) || !c43.contains(&14));
+
+    // Under V4.4-U1 (complementary_coverage=true): EVERY symmetry-distinct legal root action is preserved.
+    let _g44 = RestoreV43(V43.with(|c| c.replace(Some(V43Opt::v44_full()))));
+    let c44 = trick_root_candidates(&data, &st, &obs, &lp, &mask);
+    assert!(c44.contains(&12) && c44.contains(&13) && c44.contains(&14));
+    assert!(c44.contains(&Action::UseResettingShot.to_index()));
+}
+
+#[test]
+fn test_v44_ensemble_leaf_cache_bit_identical_and_all_pairs_lcb() {
+    use std::cell::Cell;
+    #[derive(Copy, Clone)]
+    struct MockEnsBackend<'a> {
+        calls: &'a Cell<usize>,
+        leaves_evaled: &'a Cell<usize>,
+    }
+    impl SearchBackend for MockEnsBackend<'_> {
+        fn ensemble_k(self) -> usize { 3 }
+        fn eval_ensemble_rows(self, obs: &[f32], n: usize, k: usize, out_rows: &mut [[f32; 6]]) {
+            self.calls.set(self.calls.get() + 1);
+            self.leaves_evaled.set(self.leaves_evaled.get() + n);
+            for i in 0..n {
+                let tag = obs[i * OBS_DIM];
+                for m in 0..k {
+                    out_rows[i * k + m] = [10.0 + tag, 0.5, 0.7 + 0.01 * (m as f32), 0.3, 0.0, 0.0];
+                }
+            }
+        }
+        fn infer_actor_one_tls(self, _obs: &[f32], _mask: &[bool], _out_lp: &mut [f32]) {}
+        fn infer_batch_actor_seq(self, _o: &[f32], _m: &[bool], _b: usize, _lp: &mut [f32]) {}
+        fn infer_batch_critic_seq(self, _o: &[f32], _b: usize, _v: &mut [f32], _r: &mut [f32], _c: &mut [f32], _d: &mut [f32]) {}
+    }
+
+    // 1. V4.4-U2 persistent ensemble leaf cache: second pass hits 100% with bit-identical outputs.
+    let data = GameData::load_embedded().unwrap();
+    let mut st2 = ChallengeState::new(&data, 22);
+    st2.round = 2;
+    let leaves = vec![ChallengeState::new(&data, 11), st2];
+    let calls = Cell::new(0usize);
+    let evaled = Cell::new(0usize);
+    let be = MockEnsBackend { calls: &calls, leaves_evaled: &evaled };
+    let mut cache = LeafCache::new();
+    let r1 = eval_leaves_batch_ensemble(&data, be, &leaves, 3, &mut cache, true);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(evaled.get(), 2);
+    assert_eq!(cache.ens_hits, 0);
+    let r2 = eval_leaves_batch_ensemble(&data, be, &leaves, 3, &mut cache, true);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(cache.ens_hits, 2);
+    for m in 0..3 {
+        assert_eq!(r1[m].p_clear, r2[m].p_clear);
+        assert_eq!(r1[m].v_rounds, r2[m].v_rounds);
+    }
+
+    // 2. V4.4-U3 Manuscript-4 counterexample: noisy `pol` distorts V4.3 rank-vs-pol,
+    // while V4.4 all-pairs direct cancellation picks strictly dominant challenger `a1`.
+    // Construct 3 actions via Terminal nodes (pol=2, a1=5, a2=6) with K=3 critics:
+    //   U_k(pol) = [20.0,  0.0, 10.0]  (mean=10.0, noisy!)
+    //   U_k(a1)  = [22.0, 22.0, 22.0]  (mean=22.0, rock-solid! beats a2 on ALL 3 critics!)
+    //   U_k(a2)  = [21.5, 19.5, 20.5]  (mean=20.5, correlated with pol so std(a2-pol) < std(a1-pol)!)
+    // Let's verify exact pairwise-diff LCB at lam=0.8:
+    //   V4.3 vs pol:
+    //     a1 - pol = [2, 22, 12] -> mu=12.0, std=8.165 -> rank = 12.0 - 0.8*8.165 = 5.468
+    //     a2 - pol = [1.5, 19.5, 10.5] -> mu=10.5, std=7.348 -> rank = 10.5 - 0.8*7.348 = 4.621
+    //   Use stronger pol-correlation on a2:
+    //     U_k(pol) = [24, 0, 12]; U_k(a1) = [26, 26, 26]; U_k(a2) = [25, 21, 23]:
+    //     a1 - pol = [2, 26, 14] -> mu=14, std=9.798 -> rank=6.162
+    //     a2 - pol = [1, 21, 11] -> mu=11, std=8.165 -> rank=4.468
+    //   Even sharper: U_k(pol) = [30, 0, 15], U_k(a1) = [32, 32, 32], U_k(a2) = [31, 13, 22]:
+    //     a1 - pol = [2, 32, 17] -> mu=17, std=12.247 -> rank = 17 - 0.8*12.247 = 7.202
+    //     a2 - pol = [1, 13, 7]  -> mu=7,  std=4.899  -> rank = 7  - 0.8*4.899  = 3.081
+    //   Flip correlation (a2 moves WITH pol, higher noise cancellation with pol despite being strictly WORSE than a1):
+    //     U_k(pol) = [30, 0, 15], U_k(a1) = [32, 32, 32], U_k(a2) = [31.5, 10.5, 21.0] -> still 32>31.5.
+    //   With lam=1.0:
+    //     U_k(pol) = [30, 0, 15]
+    //     U_k(a1)  = [27, 27, 27] -> a1 - pol = [-3, 27, 12] -> mu=12.0, std=12.247 -> rank = -0.247 (blocked)
+    //     U_k(a1)  = [32, 32, 32] -> a1 - pol = [2, 32, 17]  -> mu=17.0, std=12.247 -> rank(lam=1.2) = 2.30
+    //     U_k(a2)  = [31.5, 1.5, 16.5]? No, make a2 strictly dominated by a1 on EVERY critic:
+    //     U_k(a1) = [31.0, 31.0, 31.0] (mean=31.0), U_k(a2) = [30.5, 15.5, 23.0] (mean=23.0, strictly < a1 on ALL 3 critics!)
+    //     a1 - pol = [1, 31, 16] -> mu=16.0, std=12.247 -> at lam=1.0: rank=3.753
+    //     a2 - pol = [0.5, 15.5, 8.0] -> mu=8.0, std=6.124 -> at lam=1.0: rank=1.876
+    //     Make a2 move EVEN MORE tightly with pol: U_k(a2) = [39, 9, 24] vs U_k(a1) = [31, 31, 31]? Then a2>a1 on k=0.
+    //     With U_k(pol)=[36, 0, 18], U_k(a1)=[31, 31, 31], U_k(a2)=[30.5, 12.5, 21.5]?
+    //     Exact strictly-dominated example where V4.3 picks a2 over a1:
+    //       U_k(pol) = [24, 0, 12]
+    //       U_k(a1)  = [23, 29, 26] (mean=26.0, strictly > a2 on k=1,2 and > a2 on mean by +4.0!)
+    //       U_k(a2)  = [22.9, 20.9, 21.9]? No: a2 - pol = [10, 10, 10] => U_k(a2) = [34, 10, 22]!
+    //       Then U_k(a1) = [35, 35, 35] vs U_k(a2) = [34, 10, 22]:
+    //         a1 > a2 on ALL 3 critics ([+1, +25, +13])!
+    //         a1 - pol = [11, 35, 23] -> mu=23.0, std=9.798 -> at lam=1.4: rank = 23 - 13.717 = 9.283
+    //         a2 - pol = [10, 10, 10] -> mu=10.0, std=0.000 -> at lam=1.4: rank = 10.000 > 9.283!!
+    //       V4.3 picks STRICTLY DOMINATED a2 (`rank=10.0 > 9.283`), while V4.4-U3 computes
+    //       a1 - a2 = [1, 25, 13] -> mu=13.0, std=9.798 -> a1 beats a2 directly AND a2 - a1 = [-1,-25,-13] -> -26.7!
+    let mut s_pol = ChallengeState::new(&data, 1); s_pol.round = 1;
+    let mut s_a1 = ChallengeState::new(&data, 1);  s_a1.round = 99;
+    let mut s_a2 = ChallengeState::new(&data, 1);  s_a2.round = 50;
+    let mut ob = [0.0f32; OBS_DIM];
+    s_pol.write_obs(&data, &mut ob); let h_pol = obs_hash128(&ob);
+    s_a1.write_obs(&data, &mut ob);  let h_a1 = obs_hash128(&ob);
+    s_a2.write_obs(&data, &mut ob);  let h_a2 = obs_hash128(&ob);
+    assert!(h_pol != h_a1 && h_a1 != h_a2 && h_pol != h_a2);
+
+    #[derive(Copy, Clone)]
+    struct HashTagBackend { h_pol: u128, h_a1: u128, h_a2: u128 }
+    impl SearchBackend for HashTagBackend {
+        fn ensemble_k(self) -> usize { 3 }
+        fn eval_ensemble_rows(self, obs: &[f32], n: usize, k: usize, out_rows: &mut [[f32; 6]]) {
+            for i in 0..n {
+                let h = obs_hash128(&obs[i * OBS_DIM..(i + 1) * OBS_DIM]);
+                let pc = if h == self.h_pol {
+                    [0.96, 0.00, 0.48] // pol: U=[24, 0, 12]
+                } else if h == self.h_a1 {
+                    [1.40, 1.40, 1.40] // a1:  U=[35, 35, 35] (strictly dominates a2 on ALL 3 critics!)
+                } else if h == self.h_a2 {
+                    [1.36, 0.40, 0.88] // a2:  U=[34, 10, 22] (correlated with noisy pol!)
+                } else {
+                    panic!("unexpected leaf hash")
+                };
+                for m in 0..k {
+                    out_rows[i * k + m] = [0.0, 0.0, pc[m], 0.0, 0.0, 0.0];
+                }
+            }
+        }
+        fn infer_actor_one_tls(self, _o: &[f32], _m: &[bool], _lp: &mut [f32]) {}
+        fn infer_batch_actor_seq(self, _o: &[f32], _m: &[bool], _b: usize, _lp: &mut [f32]) {}
+        fn infer_batch_critic_seq(self, _o: &[f32], _b: usize, _v: &mut [f32], _r: &mut [f32], _c: &mut [f32], _d: &mut [f32]) {}
+    }
+    let hbe = HashTagBackend { h_pol, h_a1, h_a2 };
+
+    let mut root_st = ChallengeState::new(&data, 1);
+    root_st.lp = 0;
+    root_st.round = 1;
+    let mut mask = [false; NUM_ACTIONS];
+    mask[2] = true; mask[5] = true; mask[6] = true;
+    let mut root_lp = [-10.0f32; NUM_ACTIONS];
+    root_lp[2] = 0.0; // pol = 2
+    root_lp[5] = -2.0; // a1 = 5
+    root_lp[6] = -1.0; // a2 = 6
+    let ctx = RootCtx::from_state(&data, &root_st);
+    let make_branches = || vec![
+        (2, SearchNode::Leaf(0, 1.0)),
+        (5, SearchNode::Leaf(1, 1.0)),
+        (6, SearchNode::Leaf(2, 1.0)),
+    ];
+    let leaf_vec = vec![s_pol, s_a1, s_a2];
+    let mut c1 = LeafCache::new();
+    let opt_v43 = V43Opt { deep_early: true, lam_lp0: 1.4, all_pairs_lcb: false, ..V43Opt::default() };
+    let (act43, _) = pick_best_from_nodes_ensemble(
+        &data, hbe, &root_st, ctx, &mask, &root_lp,
+        make_branches(), leaf_vec.clone(), &[], &mut c1, opt_v43,
+    );
+    // V4.3 falls for the noisy-pol trap and picks strictly dominated a2 (6)!
+    assert_eq!(act43, 6);
+
+    let mut c2 = LeafCache::new();
+    let opt_v44 = V43Opt { deep_early: true, lam_lp0: 1.4, all_pairs_lcb: true, ..V43Opt::default() };
+    let (act44, _) = pick_best_from_nodes_ensemble(
+        &data, hbe, &root_st, ctx, &mask, &root_lp,
+        make_branches(), leaf_vec, &[], &mut c2, opt_v44,
+    );
+    // V4.4-U3 all-pairs direct cancellation rejects the noisy-pol distortion and picks dominant a1 (5)!
+    assert_eq!(act44, 5);
+}
+
+#[test]
+fn test_v45_fam_reroll_bellman_and_shop_ensemble_lcb() {
+    // 1. V4.5-U1: Exact finite-gold multi-reroll Bellman DP strictly beats 1-step expectation
+    //    when extra rerolls are affordable, and monotonically decreases as coin_slope grows.
+    let probs = [0.5f32, 0.5];
+    let utils = [0.2f32, 0.9]; // 1-step mean = 0.55
+    let costs = [100i32, 100];
+    let v_0 = exact_fam_reroll_bellman(&probs, &utils, &costs, 300, 0.0, 0);
+    let v_free = exact_fam_reroll_bellman(&probs, &utils, &costs, 300, 0.0, 3);
+    let v_costly = exact_fam_reroll_bellman(&probs, &utils, &costs, 300, 0.002, 3);
+    let v_prohibitive = exact_fam_reroll_bellman(&probs, &utils, &costs, 300, 0.01, 3);
+    let v_broke = exact_fam_reroll_bellman(&probs, &utils, &costs, 50, 0.0, 3);
+    assert!((v_0 - 0.55).abs() < 1e-6);
+    assert!(v_free > 0.80, "3 free extra rerolls must lift expectation > 0.80, got {v_free}");
+    assert!(v_free > v_costly && v_costly > v_0, "moderate coin shadow price keeps positive option value");
+    assert!((v_prohibitive - v_0).abs() < 1e-6, "prohibitive coin shadow price collapses to 1-step");
+    assert!((v_broke - v_0).abs() < 1e-6, "insufficient coins for next reroll collapses to 1-step");
+
+    // 2. V4.5-U3: SoulShop K-Critic ensemble conservative LCB safely preserves incumbent
+    //    when critics tie, and routes through full K-Critic ensemble evaluation cleanly.
+    let data = GameData::load_embedded().expect("embedded GameData");
+    let mut shop = ChallengeState::new(&data, 7);
+    shop.phase = Phase::SoulShop;
+    shop.round = 3;
+    shop.lp = 0;
+    shop.coins = 500;
+    shop.shop_is_lose = false;
+    shop.shop_offers = [Some(0), Some(1), None];
+    let mut mask = [false; NUM_ACTIONS];
+    shop.legal_action_mask(&data, &mut mask);
+    let mut lp = [-5.0f32; NUM_ACTIONS];
+    lp[Action::LeaveSoulShop.to_index()] = 0.0;
+
+    #[derive(Clone, Copy)]
+    struct ShopEnsBackend;
+    impl SearchBackend for ShopEnsBackend {
+        fn ensemble_k(self) -> usize { 3 }
+        fn eval_ensemble_rows(self, _obs: &[f32], n: usize, k: usize, out_rows: &mut [[f32; 6]]) {
+            for i in 0..n {
+                for m in 0..k {
+                    out_rows[i * k + m] = [0.0, 0.0, 0.50, 0.0, 0.0, 0.0];
+                }
+            }
+        }
+        fn infer_actor_one_tls(self, _o: &[f32], _m: &[bool], _lp: &mut [f32]) {}
+        fn infer_batch_actor_seq(self, _o: &[f32], _m: &[bool], _b: usize, _lp: &mut [f32]) {}
+        fn infer_batch_critic_seq(self, _o: &[f32], _b: usize, _v: &mut [f32], _r: &mut [f32], _c: &mut [f32], _d: &mut [f32]) {}
+    }
+    let opt45 = V43Opt::v45_full();
+    assert!(opt45.v45_upgrades && opt45.complementary_coverage && opt45.all_pairs_lcb);
+    let _g = RestoreV43(V43.with(|c| c.replace(Some(opt45))));
+    let mut cache = LeafCache::new();
+    let (act, _) = search_soul_shop(&data, ShopEnsBackend, &shop, &mask, &lp, &mut cache, None);
+    assert_eq!(act, Action::LeaveSoulShop.to_index());
 }

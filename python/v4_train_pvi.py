@@ -215,10 +215,10 @@ def run_search_ensemble_gpu_pumped(
     lib, eng, pukey_path: Path, net: PolicyValueNet, critic_mode: str,
     frozen_critics: list[tuple[torch.nn.Module, str]], device: torch.device,
     anchor_eps: int, iter_seed: int,
-    deep_early: bool = True, lam_lp0: float = 0.8, lam_lp1: float = 0.5, lam_lp2: float = 0.0,
+    deep_flags: int = 1, lam_lp0: float = 0.8, lam_lp1: float = 0.5, lam_lp2: float = 0.0,
     target_batch: int = 1024, max_batch: int = 4096, n_workers: int = 32, timeout_us: int = 1500,
 ) -> np.ndarray:
-    """V4.3 THEORY19-T1+T2 Heterogeneous K-Critic Ensemble Search Oracle on B580 XPU."""
+    """V4.3/V4.5 Heterogeneous K-Critic Ensemble Search Oracle (CUDA/XPU/CPU)."""
     k = 1 + len(frozen_critics)
     assert k >= 2
     obs_pin = torch.empty((max_batch, OBS_DIM), dtype=torch.float32, pin_memory=True)
@@ -227,7 +227,7 @@ def run_search_ensemble_gpu_pumped(
 
     job = lib.pvi_search_ensemble_gpu_start(
         eng, str(pukey_path).encode("utf-8"), anchor_eps, iter_seed,
-        1 if deep_early else 0, k, lam_lp0, lam_lp1, lam_lp2,
+        int(deep_flags), k, lam_lp0, lam_lp1, lam_lp2,
         target_batch, max_batch, n_workers,
     )
     assert job, "pvi_search_ensemble_gpu_start failed"
@@ -466,8 +466,8 @@ def train_pvi(args):
         del t_net, t_ckpt
     if frozen_teacher_critics:
         print(
-            f"V4 PVI | V4.3 Ensemble Teacher K={1 + len(frozen_teacher_critics)} "
-            f"(1 live + {len(frozen_teacher_critics)} frozen, deep_early={args.search_mode == 'v43'}, "
+            f"V4 PVI | Ensemble Teacher K={1 + len(frozen_teacher_critics)} "
+            f"(1 live + {len(frozen_teacher_critics)} frozen, search_mode={args.search_mode}, "
             f"lam=[{args.ens_lam_lp0}, {args.ens_lam_lp1}, {args.ens_lam_lp2}])",
             flush=True,
         )
@@ -520,7 +520,7 @@ def train_pvi(args):
         marker.replace(out_dir/"best_metrics.json")
 
     def calibration(path, iteration, previous_c, previous_b0):
-        if args.search_mode not in ("v4", "v43") or args.critic_mode == "stock":
+        if args.search_mode not in ("v4", "v43", "v44", "v45") or args.critic_mode == "stock":
             return previous_c, previous_b0, 0, None
         pairs = np.empty((args.calibration_pairs, 4), dtype=np.float32)
         rc = lib.v4_pairs(os.fsencode(path), len(pairs), 0x4000000000000000 + args.seed*1000000 +
@@ -575,7 +575,7 @@ def train_pvi(args):
 
         for it in range(args.iters):
             iter_seed = args.seed + it * 100_000
-            search_code = 2 if args.search_mode == "v43" else (1 if args.search_mode == "v4" else 0)
+            search_code = 2 if args.search_mode in ("v43", "v44", "v45") else (1 if args.search_mode == "v4" else 0)
             lib.v4_pvi_config(eng, args.lp_cond_gamma, None if weights is None else weights.ctypes.data,
                               search_code, c_cal, b0_cal, args.r_min, args.hindsight_replay)
             net.export_pukey(tmp_pukey)
@@ -680,10 +680,11 @@ def train_pvi(args):
 
             # 3. Parallel Belief Expectimax Search Oracle (CPU, B580 XPU, or V4.3 K-Critic Ensemble)
             if frozen_teacher_critics and args.gpu_search and is_accel(device):
+                d_flags = 93 if args.search_mode == "v45" else (29 if args.search_mode == "v44" else (1 if args.search_mode == "v43" else 0))
                 s_stats = run_search_ensemble_gpu_pumped(
                     lib, eng, tmp_pukey, net, args.critic_mode, frozen_teacher_critics, device,
                     args.anchor_episodes, iter_seed,
-                    deep_early=(args.search_mode == "v43"),
+                    deep_flags=d_flags,
                     lam_lp0=args.ens_lam_lp0, lam_lp1=args.ens_lam_lp1, lam_lp2=args.ens_lam_lp2,
                     target_batch=args.gpu_batch_target, max_batch=args.gpu_batch_max,
                     n_workers=args.gpu_workers,
@@ -986,7 +987,7 @@ def main():
     p.add_argument("--seed", type=int, default=401)
     p.add_argument("--out-dir", type=str)
     add_options(p)
-    p.add_argument("--search-mode", choices=["stock", "v4", "v43"], default="stock")
+    p.add_argument("--search-mode", choices=["stock", "v4", "v43", "v44", "v45"], default="stock")
     p.add_argument("--teacher-critic", action="append", default=None,
                    help="V4.3 THEORY19-T2 frozen anchor critic(s) arch:critic_mode:pt_path combined with live Critic")
     p.add_argument("--ens-lam-lp0", type=float, default=0.8)
@@ -1043,8 +1044,8 @@ def main():
     if args.promotion_fsm and not args.smoke and args.eval_episodes != 512:
         p.error("the fixed promotion cohort contains 512 seed pairs")
     # THEORY17-T2: V4/V4.3 search natively supports both twin (`v4`) and Stock (`stock`, via `b0_cal` floor) critics.
-    if args.snr_gate and args.search_mode not in ("v4", "v43"):
-        p.error("SNR requires V4 or V4.3 search")
+    if args.snr_gate and args.search_mode not in ("v4", "v43", "v44", "v45"):
+        p.error("SNR requires V4/V4.3/V4.4/V4.5 search")
     if args.teacher_critic and not args.gpu_search:
         p.error("--teacher-critic ensemble teacher requires --gpu-search")
     if not (1.0 <= args.target_sharpen <= 1.25):

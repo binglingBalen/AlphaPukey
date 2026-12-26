@@ -435,6 +435,8 @@ pub struct ChallengeState {
     pub shop_is_lose: bool,
     pub shop_offers: [Option<usize>; 3],
     pub trip_death_pending: bool,
+    #[serde(default)]
+    pub milestone_level4_retry: bool,
     #[serde(skip)]
     pub ended_by_trip: bool,
 }
@@ -462,6 +464,27 @@ impl<'de> serde::Deserialize<'de> for ChallengeState {
 }
 
 impl ChallengeState {
+    /// Exact structural equality across all deterministic game-state fields (ignoring `rng`),
+    /// proven 100% lossless for search-tree DAG deduplication since all `belief_*` expansions
+    /// use deterministic `ctx.crn` rather than `self.rng`.
+    #[inline]
+    pub fn eq_ignoring_rng(&self, other: &Self) -> bool {
+        if self.phase != other.phase
+            || self.round != other.round
+            || self.turn_in_round != other.turn_in_round
+            || self.player_alcohol != other.player_alcohol
+            || self.fam_alcohol != other.fam_alcohol
+            || self.coins != other.coins
+            || self.lp != other.lp
+            || self.hand.len() != other.hand.len()
+        {
+            return false;
+        }
+        let mut copy = self.clone();
+        copy.rng = other.rng;
+        copy == *other
+    }
+
     pub fn from_json_bounded(bytes: &[u8], data: &GameData) -> anyhow::Result<Self> {
         if bytes.len() > MAX_SNAPSHOT_JSON_BYTES {
             anyhow::bail!(
@@ -737,11 +760,13 @@ impl ChallengeState {
                 }
             }
             Phase::SoulShop => {
-                if self.shop_searches_left < 1 {
-                    return Err(format!(
-                        "SoulShop phase requires shop_searches_left >= 1, got {}",
-                        self.shop_searches_left
-                    ));
+                // Ver.1.0.2: buying souls does not consume `shop_searches_left`, and live search
+                // snapshots may have `shop_searches_left == 0` while uncovered offers remain buyable.
+                if self.shop_searches_left < 1 && self.shop_offers.iter().all(Option::is_none) {
+                    return Err(
+                        "SoulShop phase requires shop_searches_left >= 1 or at least one offer"
+                            .into(),
+                    );
                 }
             }
             Phase::Terminal { .. } => {}
@@ -1076,6 +1101,7 @@ impl ChallengeState {
             shop_is_lose: false,
             shop_offers: [None; 3],
             trip_death_pending: false,
+            milestone_level4_retry: false,
             ended_by_trip: false,
         };
         state.start_new_round(data, 1);
@@ -1174,10 +1200,15 @@ impl ChallengeState {
         matches!(self.phase, Phase::Terminal { .. })
     }
 
-    /// Challenge Mode triggers Level-4 milestone bosses whenever `InternalLevel` steps up
-    /// (`{9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99}`).
+    /// Challenge Mode triggers Level-4 milestone bosses on the FIRST entry whenever `InternalLevel`
+    /// steps up (`{9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99}`). Ver.1.0.2 binary (`0x144E0C2C0`,
+    /// `0x144E09C20`, `0x144E06A30`): retrying a milestone round after losing drops back to the
+    /// normal round table because `MaxReachedInternalLevel` was already bumped on first entry.
     pub fn is_level4_milestone(&self, data: &GameData) -> bool {
-        if self.round < 2 || self.round > data.challenge.rounds.len() {
+        if self.milestone_level4_retry
+            || self.round < 2
+            || self.round > data.challenge.rounds.len()
+        {
             return false;
         }
         let cur = &data.challenge.rounds[self.round - 1];
@@ -1287,6 +1318,46 @@ impl ChallengeState {
 
     pub fn hand_alcohol_offset(&self) -> i32 {
         self.hand.iter().map(|c| c.kind.alcohol_offset()).sum()
+    }
+
+    /// Returns `(positive_sum, negative_sum)` from hand BuffDebuff cards
+    /// (`Bad Buzz` contributes `+1` each, `Demon's Liver` contributes `-1` each).
+    #[inline]
+    pub fn hand_alcohol_offsets_split(&self) -> (i32, i32) {
+        let mut pos = 0i32;
+        let mut neg = 0i32;
+        for c in &self.hand {
+            let off = c.kind.alcohol_offset();
+            if off > 0 {
+                pos += off;
+            } else if off < 0 {
+                neg += off;
+            }
+        }
+        (pos, neg)
+    }
+
+    /// Exact Ver.1.0.2 per-glass `BCS_DrinkResultEffect_AddAlcohol` resolver (`0x144DA9910`):
+    /// - Normal drinks (`!ignore_per_glass_effects`): applies both `Demon's Liver (-1)` and
+    ///   `Bad Buzz (+1)` per glass and clamps the glass result to `[0, 99]`.
+    /// - Water (`ignore_per_glass_effects`): skips negative offsets (`Demon's Liver`) while
+    ///   still applying positive offsets (`Bad Buzz +1`), clamped to `[-99, 99]`.
+    #[inline]
+    pub fn apply_player_per_glass_buffs(
+        &self,
+        drink: &crate::data::DrinkDef,
+        base_glass_alc: i32,
+    ) -> i32 {
+        let (pos_off, neg_off) = self.hand_alcohol_offsets_split();
+        let base = base_glass_alc.clamp(-99, 99);
+        if pos_off == 0 && neg_off == 0 {
+            return base;
+        }
+        if drink.ignore_per_glass_effects {
+            (base + pos_off).clamp(-99, 99)
+        } else {
+            (base + pos_off + neg_off).clamp(0, 99)
+        }
     }
 
     pub fn effective_threshold(&self, data: &GameData, trick_idx: usize, rank: u8) -> i32 {
@@ -1443,13 +1514,11 @@ impl ChallengeState {
             }
             Phase::SoulShop => {
                 out[Action::LeaveSoulShop.to_index()] = true;
-                if self.shop_searches_left > 0 {
-                    for (k, offer) in self.shop_offers.iter().enumerate() {
-                        if let Some(s_idx) = offer
-                            && self.coins >= data.souls[*s_idx].required_coin
-                        {
-                            out[Action::BuySoulOffer(k).to_index()] = true;
-                        }
+                for (k, offer) in self.shop_offers.iter().enumerate() {
+                    if let Some(s_idx) = offer
+                        && self.coins >= data.souls[*s_idx].required_coin
+                    {
+                        out[Action::BuySoulOffer(k).to_index()] = true;
                     }
                 }
             }
@@ -1465,16 +1534,65 @@ impl ChallengeState {
         glass_mult: i32,
         current_fam_alcohol: i32,
     ) -> i32 {
+        self.preview_fam_drink_delta_with_override(
+            drink,
+            rule_mult,
+            glass_mult,
+            current_fam_alcohol,
+            false,
+        )
+    }
+
+    #[inline]
+    pub fn preview_fam_drink_delta_with_override(
+        &self,
+        drink: &crate::data::DrinkDef,
+        rule_mult: i32,
+        glass_mult: i32,
+        current_fam_alcohol: i32,
+        is_hoh_overridden: bool,
+    ) -> i32 {
         let base_alc = if drink.alcohol_follows_bartender {
             current_fam_alcohol
         } else {
             drink.alcohol
         };
-        if drink.ignore_per_glass_effects {
-            base_alc
+        // Ver.1.0.2 (`0x144DF0BB0` & `0x144DA9BF2`): natural Water receives both Blessing and
+        // Double/Triple multipliers; Heaven-or-Hell overridden Water receives Blessing (`glass_mult`)
+        // but does NOT receive board Double/Triple (`rule_mult`).
+        let eff_rule_mult = if drink.ignore_per_glass_effects && is_hoh_overridden {
+            1
         } else {
-            (base_alc * rule_mult * glass_mult).clamp(-99, 99)
-        }
+            rule_mult
+        };
+        (base_alc * eff_rule_mult * glass_mult).clamp(-99, 99)
+    }
+
+    #[inline]
+    pub fn preview_slot_drink_delta_at(
+        &self,
+        drink: &crate::data::DrinkDef,
+        slot: usize,
+        rule_mult: i32,
+        current_fam_alcohol: i32,
+    ) -> i32 {
+        self.preview_fam_drink_delta_with_override(
+            drink,
+            rule_mult,
+            self.glass_mult[slot],
+            current_fam_alcohol,
+            self.belief.overridden[slot].is_some(),
+        )
+    }
+
+    #[inline]
+    pub fn preview_slot_drink_delta(
+        &self,
+        drink: &crate::data::DrinkDef,
+        slot: usize,
+        rule_mult: i32,
+    ) -> i32 {
+        self.preview_slot_drink_delta_at(drink, slot, rule_mult, self.fam_alcohol)
     }
 
     #[inline]
@@ -1540,6 +1658,9 @@ impl ChallengeState {
     }
 
     fn start_new_round(&mut self, data: &GameData, round: usize) {
+        if round != self.round {
+            self.milestone_level4_retry = false;
+        }
         self.round = round;
         self.turn_in_round = 0;
         self.fam_alcohol_max = data.challenge_fam_alcohol_max(round);
@@ -1981,8 +2102,9 @@ impl ChallengeState {
                     let cost = data.souls[soul_idx].required_coin;
                     self.coins = (self.coins - cost).max(0);
                     self.apply_bought_soul(data, soul_idx);
-                    self.shop_searches_left = (self.shop_searches_left - 1).max(0);
-                    if self.shop_searches_left == 0 {
+                    // Ver.1.0.2 (`0x144E293E0` / `0x144E1A700`): buying a soul never consumes
+                    // `shop_searches_left`; auto-leave only once all offers on the shelf are gone.
+                    if self.shop_offers.iter().all(|o| o.is_none()) {
                         self.finish_shop_phase(data);
                     }
                 }
@@ -2206,7 +2328,7 @@ impl ChallengeState {
         let mut fam_turn_raw = 0i32;
         for &slot in fam_picks {
             let d = data.drink(self.glass_drinks[slot] as usize);
-            fam_turn_raw += self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[slot]);
+            fam_turn_raw += self.preview_slot_drink_delta(d, slot, rule_mult);
         }
         let (fam_turn_alc_delta, mut fam_busted) = if !fam_picks.is_empty() {
             let eff_delta =
@@ -2225,7 +2347,8 @@ impl ChallengeState {
         let mut player_turn_raw = 0i32;
         for &slot in player_picks {
             let d = data.drink(self.glass_drinks[slot] as usize);
-            player_turn_raw += self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[slot]);
+            let base = self.preview_slot_drink_delta(d, slot, rule_mult);
+            player_turn_raw += self.apply_player_per_glass_buffs(d, base);
             if drank_len < player_drank.len() {
                 player_drank[drank_len] = self.glass_drinks[slot] as usize;
                 drank_len += 1;
@@ -2235,8 +2358,7 @@ impl ChallengeState {
         let mut player_turn_alc_delta = 0i32;
         let mut player_busted = false;
         if !player_picks.is_empty() {
-            let buff_offset = self.hand_alcohol_offset();
-            let mut delta = player_turn_raw + buff_offset;
+            let mut delta = player_turn_raw;
             if double_fist_halve && delta > 0 {
                 delta /= 2;
             }
@@ -2721,6 +2843,7 @@ impl ChallengeState {
         self.recompute_player_alcohol_max(data);
 
         self.trip_death_pending = player_overkill;
+        self.milestone_level4_retry = true;
         self.shop_is_lose = true;
         self.shop_searches_left = 1;
         self.roll_shop_offers(data, true);
@@ -3262,11 +3385,7 @@ impl ChallengeState {
                     let (fam_turn_raw, has_fam, fs_val) = match fam_slot {
                         Some(fs) => {
                             let d = data.drink(drinks[fs] as usize);
-                            (
-                                self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[fs]),
-                                true,
-                                fs,
-                            )
+                            (self.preview_slot_drink_delta(d, fs, rule_mult), true, fs)
                         }
                         None => (0, false, 0),
                     };
@@ -3291,6 +3410,8 @@ impl ChallengeState {
                     } else if rem_len == 2
                         && drinks[rem[0]] == drinks[rem[1]]
                         && self.glass_mult[rem[0]] == self.glass_mult[rem[1]]
+                        && self.belief.overridden[rem[0]].is_some()
+                            == self.belief.overridden[rem[1]].is_some()
                     {
                         push_fam(drinks, Some(rem[0]), world_p);
                     } else {
@@ -3690,7 +3811,7 @@ impl ChallengeState {
             let mut fam_turn_raw = 0i32;
             for &fs in fam_picks {
                 let d = data.drink(drinks[fs] as usize);
-                fam_turn_raw += self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[fs]);
+                fam_turn_raw += self.preview_slot_drink_delta(d, fs, rule_mult);
             }
             let mut player_drank = [0u8; 2];
             for (idx, &ps) in picks_slice.iter().take(2).enumerate() {
@@ -3736,6 +3857,8 @@ impl ChallengeState {
                 } else if rem_len == 2
                     && drinks[rem[0]] == drinks[rem[1]]
                     && self.glass_mult[rem[0]] == self.glass_mult[rem[1]]
+                    && self.belief.overridden[rem[0]].is_some()
+                        == self.belief.overridden[rem[1]].is_some()
                 {
                     push_fam_branches(drinks, &[rem[0]], w_one);
                 } else {
@@ -6997,5 +7120,112 @@ mod tests {
             ((1u32 << st_33.pending_fam_rules[0]) | (1u32 << st_33.pending_fam_rules[1])),
             a_bits
         );
+    }
+
+    #[test]
+    fn ver102_issue2_and_dionysus_rule_fixes_verified() {
+        let data = GameData::load_embedded().unwrap();
+        let mouth = data.find_drink_index_by_id(10).unwrap() as u8;
+        let quila = data.find_drink_index_by_id(20).unwrap() as u8;
+        let water = data.find_drink_index_by_id(30).unwrap() as u8;
+
+        // 1. Milestone retry drops Level-4 rule table back to normal table; advancing to next
+        //    milestone restores Level-4 on first entry.
+        let mut st_r9 = ChallengeState::new(&data, 101);
+        st_r9.start_new_round(&data, 9);
+        assert!(st_r9.is_level4_milestone(&data));
+        assert_eq!(st_r9.effective_fam_table_level(&data), 4);
+        st_r9.lp = 2;
+        st_r9.handle_player_bust(&data);
+        assert!(st_r9.milestone_level4_retry);
+        assert!(!st_r9.is_level4_milestone(&data));
+        st_r9.step(&data, Action::LeaveSoulShop.to_index());
+        assert_eq!(st_r9.round, 9);
+        assert!(!st_r9.is_level4_milestone(&data));
+        assert_ne!(st_r9.effective_fam_table_level(&data), 4);
+        // Advancing to R18 resets retry flag -> first entry to R18 is Level-4 again.
+        st_r9.start_new_round(&data, 18);
+        assert!(st_r9.is_level4_milestone(&data));
+        assert_eq!(st_r9.effective_fam_table_level(&data), 4);
+
+        // 2 & 5. Natural Water gets Blessing & Double/Triple; HoH Water gets Blessing, NOT Double/Triple.
+        let mut st_w = ChallengeState::new(&data, 102);
+        st_w.add_active_fam_rule(FAM_DOUBLE);
+        st_w.glass_drinks = [water, water, quila];
+        st_w.glass_opened = [true, true, true];
+        st_w.glass_mult = [2, 2, 1];
+        st_w.belief = BoardBelief::from_dealt([water, water, quila]);
+        st_w.belief.set_override(1, water); // slot 1 = HoH Water; slot 0 = natural Water
+        let w_def = data.drink(water as usize);
+        assert_eq!(st_w.preview_slot_drink_delta(w_def, 0, 2), -12); // -3 * 2 (Double) * 2 (Blessing)
+        assert_eq!(st_w.preview_slot_drink_delta(w_def, 1, 2), -6);  // -3 * 1 (no Double) * 2 (Blessing)
+        st_w.glass_mult = [1, 1, 1];
+        assert_eq!(st_w.preview_slot_drink_delta(w_def, 0, 2), -6);  // -3 * 2 (Double)
+        assert_eq!(st_w.preview_slot_drink_delta(w_def, 1, 2), -3);  // -3 * 1 (HoH Water ignores Double)
+        assert_eq!(st_w.preview_slot_drink_delta(w_def, 0, 3), -9);  // -3 * 3 (Triple)
+        assert_eq!(st_w.preview_slot_drink_delta(w_def, 1, 3), -3);  // -3 * 1 (HoH Water ignores Triple)
+
+        // 3. Demon's Liver (-1) & Bad Buzz (+1) apply per glass; normal drinks floor at 0;
+        //    Water ignores Demon's Liver (-1) while still taking Bad Buzz (+1) (`0x144DA9910`).
+        let mut st_b = ChallengeState::new(&data, 103);
+        st_b.player_alcohol = 10;
+        st_b.player_alcohol_max = 50;
+        st_b.fam_alcohol_max = 50;
+        st_b.hand.clear();
+        st_b.hand.push(HandCard {
+            kind: CardKind::DemonsLiver(1),
+            remain_turns: 2,
+            sealed: false,
+        });
+        st_b.glass_drinks = [quila, quila, mouth];
+        st_b.glass_opened = [true; 3];
+        st_b.glass_mult = [1; 3];
+        st_b.belief = BoardBelief::from_dealt([quila, quila, mouth]);
+        // Double Fist on two +5 glasses with 1x Liver: (5-1) + (5-1) = +8 (NOT 5+5-1 = +9).
+        st_b.apply_cheer_outcomes(&data, &[2], &[0, 1], false);
+        assert_eq!(st_b.player_alcohol, 18);
+
+        // Hellmouth (+1) with 2x Liver floors at 0 (not -1).
+        let mut st_floor = ChallengeState::new(&data, 104);
+        st_floor.hand.clear();
+        for _ in 0..2 {
+            st_floor.hand.push(HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            });
+        }
+        assert_eq!(st_floor.apply_player_per_glass_buffs(data.drink(mouth as usize), 1), 0);
+        // Water (-3) with 2x Liver stays -3 (Liver ignored on Water).
+        assert_eq!(st_floor.apply_player_per_glass_buffs(w_def, -3), -3);
+        // Water (-3) with 2x Liver + 1x Bad Buzz becomes -2 (Liver skipped, Bad Buzz applied!).
+        st_floor.hand.push(HandCard {
+            kind: CardKind::BadBuzz,
+            remain_turns: 2,
+            sealed: false,
+        });
+        assert_eq!(st_floor.apply_player_per_glass_buffs(w_def, -3), -2);
+
+        // 4. SoulShop buying does not consume `shop_searches_left`; can buy all 3 offers even
+        //    when `shop_searches_left == 1`, and auto-exits once all offers are bought.
+        let s0 = data.find_soul_index_by_id("SOULS_COMMON_DRUNKARD01").unwrap();
+        let s1 = data.find_soul_index_by_id("SOULS_COMMON_BLESSED01").unwrap();
+        let s2 = data.find_soul_index_by_id("SOULS_UNIQUE_LUST01").unwrap();
+        let mut st_shop = ChallengeState::new(&data, 105);
+        st_shop.coins = 5000;
+        st_shop.phase = Phase::SoulShop;
+        st_shop.shop_is_lose = false;
+        st_shop.shop_searches_left = 1;
+        st_shop.shop_offers = [Some(s0), Some(s1), Some(s2)];
+        st_shop.step(&data, Action::BuySoulOffer(0).to_index());
+        assert_eq!(st_shop.phase, Phase::SoulShop);
+        assert_eq!(st_shop.shop_searches_left, 1);
+        st_shop.step(&data, Action::BuySoulOffer(1).to_index());
+        assert_eq!(st_shop.phase, Phase::SoulShop);
+        assert_eq!(st_shop.shop_searches_left, 1);
+        st_shop.step(&data, Action::BuySoulOffer(2).to_index());
+        // All 3 offers purchased -> cleanly advances to Round 2!
+        assert_eq!(st_shop.phase, Phase::BoardReroll);
+        assert_eq!(st_shop.round, 2);
     }
 }
